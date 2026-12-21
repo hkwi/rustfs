@@ -98,6 +98,15 @@ fn transit_ciphertext_version(ciphertext: &str) -> Option<u32> {
     version.parse().ok()
 }
 
+pub(crate) fn same_write_version(previous: &[u8], fresh: &[u8]) -> bool {
+    fn version(bytes: &[u8]) -> Option<(String, u32)> {
+        let envelope: DataKeyEnvelope = serde_json::from_slice(bytes).ok()?;
+        let ciphertext = std::str::from_utf8(&envelope.encrypted_key).ok()?;
+        Some((envelope.master_key_id, transit_ciphertext_version(ciphertext)?))
+    }
+    version(fresh).is_some_and(|current| version(previous).as_ref() == Some(&current))
+}
+
 /// Whether a KV2 write failed its check-and-set precondition.
 ///
 /// Mirrors the helper of the same name in `vault.rs`; the two backends keep
@@ -3579,20 +3588,20 @@ mod tests {
             service.bucket_key_for_write("wired-key", Some("alice"), &context),
             service.bucket_key_for_write("wired-key", Some("alice"), &context),
         );
-        let (_, wrapped, nonce_a) = one.expect("first write key");
-        let (_, same_wrapped, nonce_b) = two.expect("second write key");
-        assert_eq!(wrapped, same_wrapped);
-        assert_ne!(nonce_a, nonce_b);
+        let one = one.expect("first write key");
+        let two = two.expect("second write key");
+        assert_eq!(one.wrapped, two.wrapped);
+        assert_ne!(one.nonce, two.nonce);
         for requester in ["alice", "alice", "bob"] {
             let data_key = service
-                .bucket_key_for_read("wired-key", Some(requester), &wrapped, &context)
+                .bucket_key_for_read("wired-key", Some(requester), &one.wrapped, &context)
                 .await
                 .expect("read bucket key");
             assert_eq!(data_key.plaintext_key, [0x72; 32]);
         }
         assert!(
             service
-                .bucket_key_for_read("wrong-key", Some("alice"), &wrapped, &context)
+                .bucket_key_for_read("wrong-key", Some("alice"), &one.wrapped, &context)
                 .await
                 .is_err()
         );
@@ -3611,6 +3620,77 @@ mod tests {
                 .count(),
             2
         );
+    }
+
+    #[tokio::test]
+    async fn idle_bucket_key_rechecks_vault_and_shares_one_cold_read_unwrap() {
+        let metadata = TransitKeyMetadata::from_create_request(&CreateKeyRequest::default());
+        let plaintext = BASE64.encode_to_string([0x72; 32]);
+        let (vault, client) = scripted_client(vec![
+            ScriptedResponse::ok(metadata_read_data(&metadata)),
+            ScriptedResponse::ok(serde_json::json!({ "ciphertext": "vault:v1:fixture-first" })),
+            ScriptedResponse::ok(serde_json::json!({ "ciphertext": "vault:v1:fixture-refresh" })),
+            ScriptedResponse::ok(serde_json::json!({ "plaintext": plaintext })),
+            ScriptedResponse::ok(serde_json::json!({ "plaintext": plaintext })),
+            ScriptedResponse::ok(serde_json::json!({ "ciphertext": "vault:v2:fixture-rotated" })),
+            ScriptedResponse::error(403, "permission denied"),
+        ])
+        .await;
+        let manager = crate::KmsManager::new(
+            Arc::new(VaultTransitKmsBackend { client }),
+            KmsConfig {
+                backend: crate::config::KmsBackend::VaultTransit,
+                ..Default::default()
+            },
+        )
+        .with_idle_bucket_keys();
+        let cache = manager.bucket_keys().clone();
+        let service = crate::service::ObjectEncryptionService::new(manager);
+        let context = crate::types::ObjectEncryptionContext::new("fixture-bucket".to_owned(), String::new())
+            .with_encryption_context("aws:s3:arn".to_owned(), "arn:aws:s3:::fixture-bucket".to_owned());
+
+        let mut first = service
+            .bucket_key_for_write("wired-key", Some("writer"), &context)
+            .await
+            .expect("first write");
+        first.mark_wrapped();
+        cache.drop_open_idle_material();
+        let mut next = service
+            .bucket_key_for_write("wired-key", Some("writer"), &context)
+            .await
+            .expect("revalidated write");
+        next.mark_wrapped();
+        assert_eq!(first.wrapped, next.wrapped);
+        assert_ne!(first.nonce, next.nonce);
+        let write_requests = vault.requests();
+        assert!(write_requests[2].contains("/transit/encrypt/"));
+        assert!(write_requests[3].contains("/transit/decrypt/"));
+
+        for wrapped in [&first.wrapped, &next.wrapped] {
+            let read_key = service
+                .bucket_key_for_read("wired-key", Some("reader"), wrapped, &context)
+                .await
+                .expect("read object");
+            assert_eq!(read_key.plaintext_key, [0x72; 32]);
+        }
+        let read_requests = vault.requests();
+        assert_eq!(read_requests.len(), write_requests.len() + 1, "two objects should cause one cold unwrap");
+        assert!(read_requests[4].contains("/transit/decrypt/"));
+
+        cache.drop_open_idle_material();
+        let rotated = service
+            .bucket_key_for_write("wired-key", Some("writer"), &context)
+            .await
+            .expect("write with current version");
+        assert_ne!(rotated.wrapped, next.wrapped);
+        cache.drop_open_idle_material();
+        assert!(
+            service
+                .bucket_key_for_write("wired-key", Some("writer"), &context)
+                .await
+                .is_err()
+        );
+        assert_eq!(vault.requests().len(), 7, "a denied write must not try to reopen the previous key");
     }
 
     #[tokio::test]
@@ -3637,10 +3717,11 @@ mod tests {
         ));
         let context = crate::types::ObjectEncryptionContext::new("fixture-bucket".to_owned(), String::new())
             .with_encryption_context("aws:s3:arn".to_owned(), "arn:aws:s3:::fixture-bucket".to_owned());
-        let (_, wrapped, _) = service
+        let wrapped = service
             .bucket_key_for_write("wired-key", Some("alice"), &context)
             .await
-            .expect("write key");
+            .expect("write key")
+            .wrapped;
         let mut cache = crate::BucketKeyRewrapCache::default();
         let first = service
             .rewrap_bucket_key(&wrapped, &context, &mut cache)

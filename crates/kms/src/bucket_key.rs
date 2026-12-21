@@ -22,13 +22,17 @@ use crate::types::{ObjectEncryptionContext, RewrapDataKeyResponse};
 use moka::future::Cache;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
-use tokio::sync::OnceCell;
+use tokio::sync::{Mutex as AsyncMutex, OnceCell};
+use tokio::time::Instant;
 
 const BUCKET_KEY_TTL: Duration = Duration::from_secs(60);
 const MAX_BUCKET_KEYS: u64 = 1024;
 const MAX_WRAPS: u64 = 1 << 20;
+const WRITE_IDLE: Duration = Duration::from_secs(10 * 60);
+const WRITE_MAX_AGE: Duration = Duration::from_secs(30 * 60);
+const ENV_WRITE_IDLE_REUSE: &str = "RUSTFS_KMS_BUCKET_KEY_IDLE_REUSE";
 
 #[derive(Clone, Hash, PartialEq, Eq)]
 struct Scope {
@@ -46,21 +50,177 @@ struct BucketKey {
 
 impl BucketKey {
     fn reserve_nonce(&self) -> Option<[u8; 12]> {
-        let sequence = self
-            .wraps
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| (n < MAX_WRAPS).then(|| n + 1))
-            .ok()?;
-        let mut nonce = [0; 12];
-        nonce[4..].copy_from_slice(&sequence.to_be_bytes());
-        Some(nonce)
+        reserve_nonce(&self.wraps)
     }
+}
+
+fn reserve_nonce(wraps: &AtomicU64) -> Option<[u8; 12]> {
+    let sequence = wraps
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| (n < MAX_WRAPS).then(|| n + 1))
+        .ok()?;
+    let mut nonce = [0; 12];
+    nonce[4..].copy_from_slice(&sequence.to_be_bytes());
+    Some(nonce)
 }
 
 type WriteSlot = Arc<OnceCell<Result<BucketKey>>>;
 type ReservedWriteKey = (DataKey, Vec<u8>, [u8; 12]);
 
+/// A single write reservation. Record success only once the object key has been wrapped.
+pub struct BucketKeyWrite {
+    pub data_key: DataKey,
+    pub wrapped: Vec<u8>,
+    pub nonce: [u8; 12],
+    candidate: Option<Arc<WriteCandidate>>,
+}
+
+impl BucketKeyWrite {
+    pub fn mark_wrapped(&mut self) {
+        if let Some(candidate) = self.candidate.take()
+            && let Ok(mut last_wrap) = candidate.last_wrap.lock()
+        {
+            *last_wrap = Instant::now();
+        }
+    }
+}
+
+struct WriteCandidate {
+    wrapped: Vec<u8>,
+    created: Instant,
+    last_wrap: Mutex<Instant>,
+    wraps: AtomicU64,
+}
+
+impl WriteCandidate {
+    fn new(wrapped: Vec<u8>, created: Instant) -> Self {
+        Self {
+            wrapped,
+            created,
+            last_wrap: Mutex::new(created),
+            wraps: AtomicU64::new(0),
+        }
+    }
+
+    fn eligible(&self, now: Instant) -> bool {
+        self.wraps.load(Ordering::Relaxed) < MAX_WRAPS && self.within_time_limits(now)
+    }
+
+    fn within_time_limits(&self, now: Instant) -> bool {
+        now.duration_since(self.created) < WRITE_MAX_AGE
+            && self
+                .last_wrap
+                .lock()
+                .is_ok_and(|last| now.saturating_duration_since(*last) < WRITE_IDLE)
+    }
+}
+
+#[derive(Clone)]
+struct OpenWriteKey {
+    candidate: Arc<WriteCandidate>,
+    data_key: DataKey,
+    validated_at: Instant,
+}
+
+type CandidateSlot = Arc<AsyncMutex<Option<Arc<WriteCandidate>>>>;
+
+struct IdleWrites {
+    candidates: Cache<Scope, CandidateSlot>,
+    opened: Cache<Scope, OpenWriteKey>,
+}
+
+impl IdleWrites {
+    fn new() -> Self {
+        Self {
+            candidates: Cache::builder().max_capacity(MAX_BUCKET_KEYS).build(),
+            opened: Cache::builder()
+                .max_capacity(MAX_BUCKET_KEYS)
+                .time_to_live(BUCKET_KEY_TTL)
+                .build(),
+        }
+    }
+
+    async fn reserve<F>(
+        &self,
+        scope: &Scope,
+        generation: &AtomicU64,
+        refresh: impl FnOnce(Option<Arc<WriteCandidate>>, Instant) -> F + Send,
+    ) -> Result<BucketKeyWrite>
+    where
+        F: Future<Output = Result<(Arc<WriteCandidate>, DataKey)>> + Send,
+    {
+        let slot = self
+            .candidates
+            .get_with(scope.clone(), async { CandidateSlot::default() })
+            .await;
+        // Serialize refreshes per scope. The existing bounded Vault request policy
+        // bounds the hold time; invalidation does not take this lock.
+        let mut candidate = slot.lock().await;
+        if scope.generation != generation.load(Ordering::Acquire) {
+            return Err(KmsError::backend_error("SSE-KMS bucket key cache invalidated during write"));
+        }
+        let opened = self.opened.get(scope).await;
+        let now = Instant::now();
+        let (opened, refreshed) = match (candidate.as_ref(), opened) {
+            (Some(current), Some(opened))
+                if Arc::ptr_eq(current, &opened.candidate)
+                    && now.duration_since(opened.validated_at) < BUCKET_KEY_TTL
+                    && current.eligible(now) =>
+            {
+                (opened, false)
+            }
+            _ => {
+                let previous = candidate.take().filter(|key| key.eligible(now));
+                let (key, data_key) = refresh(previous, now).await?;
+                (
+                    OpenWriteKey {
+                        candidate: key,
+                        data_key,
+                        validated_at: now,
+                    },
+                    true,
+                )
+            }
+        };
+        if !self
+            .candidates
+            .get(scope)
+            .await
+            .is_some_and(|active| Arc::ptr_eq(&active, &slot))
+            || scope.generation != generation.load(Ordering::Acquire)
+            || opened.validated_at.elapsed() >= BUCKET_KEY_TTL
+            || !opened.candidate.eligible(Instant::now())
+        {
+            return Err(KmsError::backend_error("SSE-KMS bucket key write reservation expired"));
+        }
+        let nonce = reserve_nonce(&opened.candidate.wraps)
+            .ok_or_else(|| KmsError::backend_error("SSE-KMS bucket key wrap budget exhausted"))?;
+        if refreshed {
+            self.opened.insert(scope.clone(), opened.clone()).await;
+        }
+        if !self
+            .candidates
+            .get(scope)
+            .await
+            .is_some_and(|active| Arc::ptr_eq(&active, &slot))
+            || scope.generation != generation.load(Ordering::Acquire)
+            || opened.validated_at.elapsed() >= BUCKET_KEY_TTL
+            || !opened.candidate.within_time_limits(Instant::now())
+        {
+            return Err(KmsError::backend_error("SSE-KMS bucket key write reservation expired"));
+        }
+        *candidate = Some(opened.candidate.clone());
+        Ok(BucketKeyWrite {
+            data_key: opened.data_key,
+            wrapped: opened.candidate.wrapped.clone(),
+            nonce,
+            candidate: Some(opened.candidate),
+        })
+    }
+}
+
 pub(crate) struct BucketKeyCache {
     writes: Cache<Scope, WriteSlot>,
+    idle_writes: Option<IdleWrites>,
     reads: Cache<(Scope, Vec<u8>), DataKey>,
     generation: AtomicU64,
 }
@@ -93,11 +253,16 @@ impl Default for BucketKeyRewrapCache {
 
 impl BucketKeyCache {
     pub(crate) fn new() -> Self {
+        Self::with_idle_reuse(rustfs_utils::get_env_bool(ENV_WRITE_IDLE_REUSE, false))
+    }
+
+    pub(crate) fn with_idle_reuse(enabled: bool) -> Self {
         Self {
             writes: Cache::builder()
                 .max_capacity(MAX_BUCKET_KEYS)
                 .time_to_live(BUCKET_KEY_TTL)
                 .build(),
+            idle_writes: enabled.then(IdleWrites::new),
             reads: Cache::builder()
                 .max_capacity(MAX_BUCKET_KEYS)
                 .time_to_live(BUCKET_KEY_TTL)
@@ -106,10 +271,21 @@ impl BucketKeyCache {
         }
     }
 
+    #[cfg(all(test, feature = "vault"))]
+    pub(crate) fn drop_open_idle_material(&self) {
+        if let Some(idle) = &self.idle_writes {
+            idle.opened.invalidate_all();
+        }
+    }
+
     pub(crate) fn invalidate(&self) {
         // A miss already fetching a key cannot publish to the new generation.
         self.generation.fetch_add(1, Ordering::AcqRel);
         self.writes.invalidate_all();
+        if let Some(idle) = &self.idle_writes {
+            idle.candidates.invalidate_all();
+            idle.opened.invalidate_all();
+        }
         self.reads.invalidate_all();
     }
 
@@ -238,22 +414,52 @@ impl ObjectEncryptionService {
         key_id: &str,
         requester: Option<&str>,
         context: &ObjectEncryptionContext,
-    ) -> Result<(DataKey, Vec<u8>, [u8; 12])> {
+    ) -> Result<BucketKeyWrite> {
         if !self.supports_bucket_keys() {
             return Err(KmsError::invalid_operation("Bucket Keys require Vault Transit"));
         }
         let cache = self.kms_manager.bucket_keys();
         let scope = cache.scope(key_id, requester, context);
-        cache
+        let key_id = Some(key_id.to_owned());
+        if let Some(idle) = &cache.idle_writes
+            && requester.is_some_and(|account| !account.is_empty())
+        {
+            return idle
+                .reserve(&scope, &cache.generation, |previous, now| async move {
+                    // Match the existing write permission check and obtain the version
+                    // Vault uses for new writes, not just a successful decrypt.
+                    let (fresh, wrapped) = self.create_data_key(&key_id, context).await?;
+                    #[cfg(feature = "vault")]
+                    if let Some(previous) = previous.filter(|key| {
+                        key.eligible(Instant::now()) && crate::backends::vault_transit::same_write_version(&key.wrapped, &wrapped)
+                    }) {
+                        let opened = self.decrypt_data_key(&previous.wrapped, context).await?;
+                        if previous.eligible(Instant::now()) {
+                            return Ok((previous, opened));
+                        }
+                    }
+                    #[cfg(not(feature = "vault"))]
+                    let _ = previous;
+                    Ok((Arc::new(WriteCandidate::new(wrapped, now)), fresh))
+                })
+                .await;
+        }
+        let (data_key, wrapped, nonce) = cache
             .reserve_write_key(&scope, || async {
-                let (data_key, wrapped) = self.create_data_key(&Some(key_id.to_owned()), context).await?;
+                let (data_key, wrapped) = self.create_data_key(&key_id, context).await?;
                 Ok(BucketKey {
                     data_key,
                     wrapped,
                     wraps: AtomicU64::new(0),
                 })
             })
-            .await
+            .await?;
+        Ok(BucketKeyWrite {
+            data_key,
+            wrapped,
+            nonce,
+            candidate: None,
+        })
     }
 
     /// Open a Vault-wrapped bucket key after the caller has authorized the
@@ -312,6 +518,89 @@ mod tests {
             wrapped: vec![id],
             wraps: AtomicU64::new(wraps),
         }
+    }
+
+    fn fixture_idle_scope() -> Scope {
+        BucketKeyCache::with_idle_reuse(false).scope(
+            "test-key",
+            Some("test-writer"),
+            &ObjectEncryptionContext::new("test-bucket".into(), String::new()),
+        )
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_bucket_key_survives_write_bursts_but_not_absolute_limit() {
+        let idle = IdleWrites::new();
+        let scope = fixture_idle_scope();
+        let generation = AtomicU64::new(0);
+        let mut nonces = Vec::new();
+        for step in 0..=6 {
+            if step > 0 {
+                tokio::time::advance(Duration::from_secs(5 * 60)).await;
+            }
+            let mut reservation = idle
+                .reserve(&scope, &generation, |previous, now| async move {
+                    assert_eq!(previous.is_some(), (1..6).contains(&step));
+                    let id = if step == 6 { 2 } else { 1 };
+                    let fixture = fixture_key(id, 0);
+                    Ok((
+                        previous.unwrap_or_else(|| Arc::new(WriteCandidate::new(fixture.wrapped, now))),
+                        fixture.data_key,
+                    ))
+                })
+                .await
+                .expect("reserve for this write burst");
+            assert_eq!(reservation.wrapped, [if step == 6 { 2 } else { 1 }]);
+            if step != 6 {
+                assert!(!nonces.contains(&reservation.nonce));
+                nonces.push(reservation.nonce);
+            }
+            reservation.mark_wrapped();
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_bucket_key_failed_wrap_does_not_extend_idle_deadline() {
+        let idle = IdleWrites::new();
+        let scope = fixture_idle_scope();
+        let generation = AtomicU64::new(0);
+        let create = |previous: Option<Arc<WriteCandidate>>, now| async move {
+            let fixture = fixture_key(if previous.is_some() { 1 } else { 2 }, 0);
+            Ok((
+                previous.unwrap_or_else(|| Arc::new(WriteCandidate::new(fixture.wrapped, now))),
+                fixture.data_key,
+            ))
+        };
+        let mut first = idle.reserve(&scope, &generation, create).await.expect("initial key");
+        first.mark_wrapped();
+        tokio::time::advance(WRITE_IDLE / 2).await;
+        let failed = idle.reserve(&scope, &generation, create).await.expect("write reservation");
+        assert_eq!(first.wrapped, failed.wrapped);
+        drop(failed);
+        tokio::time::advance(WRITE_IDLE / 2).await;
+        idle.reserve(&scope, &generation, |previous, now| async move {
+            assert!(previous.is_none(), "reservation without a completed wrap must not extend idle reuse");
+            create(previous, now).await
+        })
+        .await
+        .expect("new key at the idle boundary");
+    }
+
+    #[tokio::test]
+    async fn idle_bucket_key_rejects_refresh_crossing_invalidation() {
+        let idle = IdleWrites::new();
+        let scope = fixture_idle_scope();
+        let generation = AtomicU64::new(0);
+        let generation_ref = &generation;
+        let result = idle
+            .reserve(&scope, &generation, |_, now| async move {
+                generation_ref.fetch_add(1, Ordering::Release);
+                let fixture = fixture_key(1, 0);
+                Ok((Arc::new(WriteCandidate::new(fixture.wrapped, now)), fixture.data_key))
+            })
+            .await;
+        assert!(result.is_err(), "a Vault response from an old generation cannot authorize a wrap");
+        assert!(idle.opened.get(&scope).await.is_none());
     }
 
     #[tokio::test]

@@ -149,6 +149,12 @@ impl KmsManager {
         &self.bucket_keys
     }
 
+    #[cfg(all(test, feature = "vault"))]
+    pub(crate) fn with_idle_bucket_keys(mut self) -> Self {
+        self.bucket_keys = Arc::new(BucketKeyCache::with_idle_reuse(true));
+        self
+    }
+
     pub(crate) fn backend_kind(&self) -> &'static str {
         self.backend_kind
     }
