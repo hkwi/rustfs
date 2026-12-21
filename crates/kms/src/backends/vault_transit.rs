@@ -3632,6 +3632,8 @@ mod tests {
             ScriptedResponse::ok(serde_json::json!({ "ciphertext": "vault:v1:fixture-refresh" })),
             ScriptedResponse::ok(serde_json::json!({ "plaintext": plaintext })),
             ScriptedResponse::ok(serde_json::json!({ "plaintext": plaintext })),
+            ScriptedResponse::ok(serde_json::json!({ "ciphertext": "vault:v1:fixture-write-only" })),
+            ScriptedResponse::error(403, "permission denied"),
             ScriptedResponse::ok(serde_json::json!({ "ciphertext": "vault:v2:fixture-rotated" })),
             ScriptedResponse::error(403, "permission denied"),
         ])
@@ -3678,11 +3680,22 @@ mod tests {
         assert!(read_requests[4].contains("/transit/decrypt/"));
 
         cache.drop_open_idle_material();
+        let mut fallback = service
+            .bucket_key_for_write("wired-key", Some("writer"), &context)
+            .await
+            .expect("a denied optional decrypt must preserve the successful new write");
+        let fallback_envelope: DataKeyEnvelope = serde_json::from_slice(&fallback.wrapped).expect("fresh key envelope");
+        assert_eq!(fallback_envelope.encrypted_key, "vault:v1:fixture-write-only".as_bytes());
+        assert_eq!(fallback.nonce, [0; 12], "the fallback is a new Bucket Key, not the rejected candidate");
+        fallback.mark_wrapped();
+        assert_eq!(vault.requests().len(), 7);
+
+        cache.drop_open_idle_material();
         let rotated = service
             .bucket_key_for_write("wired-key", Some("writer"), &context)
             .await
             .expect("write with current version");
-        assert_ne!(rotated.wrapped, next.wrapped);
+        assert_ne!(rotated.wrapped, fallback.wrapped);
         cache.drop_open_idle_material();
         assert!(
             service
@@ -3690,7 +3703,7 @@ mod tests {
                 .await
                 .is_err()
         );
-        assert_eq!(vault.requests().len(), 7, "a denied write must not try to reopen the previous key");
+        assert_eq!(vault.requests().len(), 9, "a denied write must not try to reopen the previous key");
     }
 
     #[tokio::test]

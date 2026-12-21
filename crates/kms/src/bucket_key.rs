@@ -24,7 +24,7 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
-use tokio::sync::{Mutex as AsyncMutex, OnceCell};
+use tokio::sync::OnceCell;
 use tokio::time::Instant;
 
 const BUCKET_KEY_TTL: Duration = Duration::from_secs(60);
@@ -114,18 +114,27 @@ impl WriteCandidate {
     }
 }
 
-#[derive(Clone)]
 struct OpenWriteKey {
     candidate: Arc<WriteCandidate>,
     data_key: DataKey,
     validated_at: Instant,
 }
 
-type CandidateSlot = Arc<AsyncMutex<Option<Arc<WriteCandidate>>>>;
+impl OpenWriteKey {
+    fn within_time_limits(&self, now: Instant) -> bool {
+        now.duration_since(self.validated_at) < BUCKET_KEY_TTL && self.candidate.within_time_limits(now)
+    }
+
+    fn can_reserve(&self) -> bool {
+        self.candidate.wraps.load(Ordering::Relaxed) < MAX_WRAPS && self.within_time_limits(Instant::now())
+    }
+}
+
+type IdleOpenSlot = Arc<OnceCell<Result<Option<OpenWriteKey>>>>;
 
 struct IdleWrites {
-    candidates: Cache<Scope, CandidateSlot>,
-    opened: Cache<Scope, OpenWriteKey>,
+    candidates: Cache<Scope, Arc<WriteCandidate>>,
+    opened: Cache<Scope, IdleOpenSlot>,
 }
 
 impl IdleWrites {
@@ -139,82 +148,109 @@ impl IdleWrites {
         }
     }
 
+    async fn open_slot(&self, scope: &Scope, replace: impl FnMut(&IdleOpenSlot) -> bool + Send) -> IdleOpenSlot {
+        self.opened
+            .entry_by_ref(scope)
+            .or_insert_with_if(async { Arc::new(OnceCell::new()) }, replace)
+            .await
+            .into_value()
+    }
+
     async fn reserve<F>(
         &self,
         scope: &Scope,
         generation: &AtomicU64,
-        refresh: impl FnOnce(Option<Arc<WriteCandidate>>, Instant) -> F + Send,
+        refresh: impl Fn(Option<Arc<WriteCandidate>>, Instant) -> F + Send + Sync,
     ) -> Result<BucketKeyWrite>
     where
         F: Future<Output = Result<(Arc<WriteCandidate>, DataKey)>> + Send,
     {
-        let slot = self
-            .candidates
-            .get_with(scope.clone(), async { CandidateSlot::default() })
-            .await;
-        // Serialize refreshes per scope. The existing bounded Vault request policy
-        // bounds the hold time; invalidation does not take this lock.
-        let mut candidate = slot.lock().await;
-        if scope.generation != generation.load(Ordering::Acquire) {
-            return Err(KmsError::backend_error("SSE-KMS bucket key cache invalidated during write"));
+        if let Some(reservation) = self.try_reserve(scope, generation, &refresh).await? {
+            return Ok(reservation);
         }
-        let opened = self.opened.get(scope).await;
-        let now = Instant::now();
-        let (opened, refreshed) = match (candidate.as_ref(), opened) {
-            (Some(current), Some(opened))
-                if Arc::ptr_eq(current, &opened.candidate)
-                    && now.duration_since(opened.validated_at) < BUCKET_KEY_TTL
-                    && current.eligible(now) =>
-            {
-                (opened, false)
+        let current = Scope {
+            generation: generation.load(Ordering::Acquire),
+            ..scope.clone()
+        };
+        self.try_reserve(&current, generation, &refresh)
+            .await?
+            .ok_or_else(|| KmsError::backend_error("SSE-KMS bucket key cache invalidated again during write"))
+    }
+
+    // None is reserved for invalidation; backend errors must not trigger a retry.
+    async fn try_reserve<F>(
+        &self,
+        scope: &Scope,
+        generation: &AtomicU64,
+        refresh: &(impl Fn(Option<Arc<WriteCandidate>>, Instant) -> F + Send + Sync),
+    ) -> Result<Option<BucketKeyWrite>>
+    where
+        F: Future<Output = Result<(Arc<WriteCandidate>, DataKey)>> + Send,
+    {
+        let mut slot = self
+            .open_slot(scope, |slot| match slot.get() {
+                None => false,
+                Some(Ok(Some(opened))) => !opened.can_reserve(),
+                Some(_) => true,
+            })
+            .await;
+        for attempt in 0..2 {
+            if scope.generation != generation.load(Ordering::Acquire) {
+                return Ok(None);
             }
-            _ => {
-                let previous = candidate.take().filter(|key| key.eligible(now));
-                let (key, data_key) = refresh(previous, now).await?;
-                (
-                    OpenWriteKey {
-                        candidate: key,
+            let result = slot
+                .get_or_init(|| async {
+                    let previous = self.candidates.get(scope).await;
+                    if scope.generation != generation.load(Ordering::Acquire) {
+                        return Ok(None);
+                    }
+                    let now = Instant::now();
+                    let previous = previous.filter(|key| key.eligible(now));
+                    let (candidate, data_key) = refresh(previous.clone(), now).await?;
+                    if scope.generation != generation.load(Ordering::Acquire) {
+                        return Ok(None);
+                    }
+                    // Reopening an evicted candidate must not re-admit it. In-flight
+                    // holders still share its nonce counter until their reservations finish.
+                    if !previous.as_ref().is_some_and(|previous| Arc::ptr_eq(previous, &candidate)) {
+                        self.candidates.insert(scope.clone(), candidate.clone()).await;
+                    }
+                    if scope.generation != generation.load(Ordering::Acquire) {
+                        return Ok(None);
+                    }
+                    Ok(Some(OpenWriteKey {
+                        candidate,
                         data_key,
                         validated_at: now,
-                    },
-                    true,
-                )
+                    }))
+                })
+                .await;
+            let Some(opened) = result.as_ref().map_err(Clone::clone)? else {
+                return Ok(None);
+            };
+            if scope.generation != generation.load(Ordering::Acquire) {
+                return Ok(None);
             }
-        };
-        if !self
-            .candidates
-            .get(scope)
-            .await
-            .is_some_and(|active| Arc::ptr_eq(&active, &slot))
-            || scope.generation != generation.load(Ordering::Acquire)
-            || opened.validated_at.elapsed() >= BUCKET_KEY_TTL
-            || !opened.candidate.eligible(Instant::now())
-        {
-            return Err(KmsError::backend_error("SSE-KMS bucket key write reservation expired"));
+            if opened.within_time_limits(Instant::now())
+                && let Some(nonce) = reserve_nonce(&opened.candidate.wraps)
+            {
+                if scope.generation != generation.load(Ordering::Acquire) {
+                    return Ok(None);
+                }
+                if opened.within_time_limits(Instant::now()) {
+                    return Ok(Some(BucketKeyWrite {
+                        data_key: opened.data_key.clone(),
+                        wrapped: opened.candidate.wrapped.clone(),
+                        nonce,
+                        candidate: Some(opened.candidate.clone()),
+                    }));
+                }
+            }
+            if attempt == 0 {
+                slot = self.open_slot(scope, |current| Arc::ptr_eq(current, &slot)).await;
+            }
         }
-        let nonce = reserve_nonce(&opened.candidate.wraps)
-            .ok_or_else(|| KmsError::backend_error("SSE-KMS bucket key wrap budget exhausted"))?;
-        if refreshed {
-            self.opened.insert(scope.clone(), opened.clone()).await;
-        }
-        if !self
-            .candidates
-            .get(scope)
-            .await
-            .is_some_and(|active| Arc::ptr_eq(&active, &slot))
-            || scope.generation != generation.load(Ordering::Acquire)
-            || opened.validated_at.elapsed() >= BUCKET_KEY_TTL
-            || !opened.candidate.within_time_limits(Instant::now())
-        {
-            return Err(KmsError::backend_error("SSE-KMS bucket key write reservation expired"));
-        }
-        *candidate = Some(opened.candidate.clone());
-        Ok(BucketKeyWrite {
-            data_key: opened.data_key,
-            wrapped: opened.candidate.wrapped.clone(),
-            nonce,
-            candidate: Some(opened.candidate),
-        })
+        Err(KmsError::backend_error("SSE-KMS bucket key write reservation expired or exhausted"))
     }
 }
 
@@ -424,19 +460,19 @@ impl ObjectEncryptionService {
         if let Some(idle) = &cache.idle_writes
             && requester.is_some_and(|account| !account.is_empty())
         {
+            let key_id = &key_id;
             return idle
                 .reserve(&scope, &cache.generation, |previous, now| async move {
                     // Match the existing write permission check and obtain the version
                     // Vault uses for new writes, not just a successful decrypt.
-                    let (fresh, wrapped) = self.create_data_key(&key_id, context).await?;
+                    let (fresh, wrapped) = self.create_data_key(key_id, context).await?;
                     #[cfg(feature = "vault")]
                     if let Some(previous) = previous.filter(|key| {
                         key.eligible(Instant::now()) && crate::backends::vault_transit::same_write_version(&key.wrapped, &wrapped)
-                    }) {
-                        let opened = self.decrypt_data_key(&previous.wrapped, context).await?;
-                        if previous.eligible(Instant::now()) {
-                            return Ok((previous, opened));
-                        }
+                    }) && let Ok(opened) = self.decrypt_data_key(&previous.wrapped, context).await
+                        && previous.eligible(Instant::now())
+                    {
+                        return Ok((previous, opened));
                     }
                     #[cfg(not(feature = "vault"))]
                     let _ = previous;
@@ -587,20 +623,129 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn idle_bucket_key_rejects_refresh_crossing_invalidation() {
+    async fn idle_bucket_key_retries_refresh_invalidation_once_in_the_current_generation() {
+        for invalidate_again in [false, true] {
+            let idle = IdleWrites::new();
+            let scope = fixture_idle_scope();
+            let generation = AtomicU64::new(0);
+            let calls = AtomicUsize::new(0);
+            let result = idle
+                .reserve(&scope, &generation, |previous, now| {
+                    let call = calls.fetch_add(1, Ordering::Relaxed);
+                    if call == 0 || invalidate_again {
+                        generation.fetch_add(1, Ordering::Release);
+                    }
+                    async move {
+                        assert!(previous.is_none(), "the prior generation must not supply a candidate");
+                        let fixture = fixture_key(if call == 0 { 1 } else { 2 }, 0);
+                        Ok((Arc::new(WriteCandidate::new(fixture.wrapped, now)), fixture.data_key))
+                    }
+                })
+                .await;
+            if invalidate_again {
+                assert!(matches!(result, Err(KmsError::BackendError { .. })));
+            } else {
+                let reservation = result.expect("the new generation must be able to write");
+                assert_eq!(reservation.wrapped, [2]);
+                assert_eq!(reservation.nonce, [0; 12]);
+            }
+            assert_eq!(calls.load(Ordering::Relaxed), 2);
+            assert!(
+                idle.candidates.get(&scope).await.is_none(),
+                "the old generation must not publish a candidate"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn idle_bucket_key_completes_in_flight_write_without_readmitting_an_evicted_candidate() {
         let idle = IdleWrites::new();
         let scope = fixture_idle_scope();
         let generation = AtomicU64::new(0);
-        let generation_ref = &generation;
-        let result = idle
+        let first = idle
             .reserve(&scope, &generation, |_, now| async move {
-                generation_ref.fetch_add(1, Ordering::Release);
                 let fixture = fixture_key(1, 0);
                 Ok((Arc::new(WriteCandidate::new(fixture.wrapped, now)), fixture.data_key))
             })
-            .await;
-        assert!(result.is_err(), "a Vault response from an old generation cannot authorize a wrap");
+            .await
+            .expect("initial write");
+        idle.opened.invalidate(&scope).await;
+        let idle_ref = &idle;
+        let scope_ref = &scope;
+        let next = idle
+            .reserve(&scope, &generation, |previous, _| async move {
+                let previous = previous.expect("retained candidate");
+                idle_ref.candidates.invalidate(scope_ref).await;
+                idle_ref.opened.invalidate(scope_ref).await;
+                Ok((previous, fixture_key(1, 0).data_key))
+            })
+            .await
+            .expect("an eviction must not fail an already validated write");
+        assert_eq!(first.wrapped, next.wrapped);
+        assert_ne!(first.nonce, next.nonce);
+        assert!(idle.candidates.get(&scope).await.is_none());
         assert!(idle.opened.get(&scope).await.is_none());
+        let fresh = idle
+            .reserve(&scope, &generation, |previous, now| async move {
+                assert!(previous.is_none(), "evicted candidate must not be restored");
+                let fixture = fixture_key(2, 0);
+                Ok((Arc::new(WriteCandidate::new(fixture.wrapped, now)), fixture.data_key))
+            })
+            .await
+            .expect("a later write can create a fresh candidate");
+        assert_eq!(fresh.wrapped, [2]);
+    }
+
+    #[tokio::test]
+    async fn idle_bucket_key_waiters_share_backend_failure_and_later_write_can_retry() {
+        let idle = IdleWrites::new();
+        let scope = fixture_idle_scope();
+        let generation = AtomicU64::new(0);
+        let calls = AtomicUsize::new(0);
+        let started = tokio::sync::Notify::new();
+        let finish = tokio::sync::Notify::new();
+        let refresh = |_, _| async {
+            if calls.fetch_add(1, Ordering::Relaxed) == 0 {
+                started.notify_one();
+                finish.notified().await;
+            }
+            Err(KmsError::backend_error("fixture Vault unavailable"))
+        };
+        let (first, waiting) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(idle.reserve(&scope, &generation, refresh), async {
+                started.notified().await;
+                let mut waiting: Vec<_> = (0..49)
+                    .map(|_| Box::pin(idle.reserve(&scope, &generation, refresh)))
+                    .collect();
+                std::future::poll_fn(|cx| {
+                    for request in &mut waiting {
+                        assert!(request.as_mut().poll(cx).is_pending());
+                    }
+                    std::task::Poll::Ready(())
+                })
+                .await;
+                finish.notify_one();
+                let mut results = Vec::new();
+                for request in waiting {
+                    results.push(request.await);
+                }
+                results
+            })
+        })
+        .await
+        .expect("all writes must finish after the shared refresh");
+        for result in std::iter::once(first).chain(waiting) {
+            assert!(matches!(result, Err(KmsError::BackendError { message }) if message == "fixture Vault unavailable"));
+        }
+        assert_eq!(calls.load(Ordering::Relaxed), 1, "50 waiters must not serialize 50 Vault requests");
+        let recovered = idle
+            .reserve(&scope, &generation, |_, now| async move {
+                let fixture = fixture_key(2, 0);
+                Ok((Arc::new(WriteCandidate::new(fixture.wrapped, now)), fixture.data_key))
+            })
+            .await
+            .expect("a later write can refresh after the failed cohort");
+        assert_eq!(recovered.wrapped, [2]);
     }
 
     #[tokio::test]
