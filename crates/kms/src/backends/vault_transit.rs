@@ -68,6 +68,8 @@ const METADATA_CAS_ATTEMPTS: u32 = 5;
 /// call names a key that does not exist.
 const TRANSIT_KEY_NOT_FOUND_MESSAGE: &str = "encryption key not found";
 
+const BUCKET_KEY_REOPEN_DEADLINE: Duration = Duration::from_millis(250);
+
 /// TTL bound on cached metadata records. This caps how long one node can keep
 /// acting on lifecycle state another node has since changed (disable,
 /// schedule-deletion): the divergence window is one TTL instead of "until
@@ -410,6 +412,12 @@ impl From<TransitKeyMetadataPersisted> for TransitKeyMetadata {
     }
 }
 
+#[derive(Clone, Copy)]
+enum TransitDecryptMode {
+    Required,
+    BucketKeyReopen,
+}
+
 pub struct VaultTransitKmsClient {
     credentials: Arc<VaultCredentialProvider>,
     config: VaultTransitConfig,
@@ -590,23 +598,32 @@ impl VaultTransitKmsClient {
         key_id: &str,
         ciphertext: &str,
         encryption_context: &HashMap<String, String>,
+        mode: TransitDecryptMode,
     ) -> Result<Vec<u8>> {
         validate_key_id_segment(key_id)?;
         let aad = Self::canonicalize_context(encryption_context)?;
         let aad = aad.as_deref();
+        let mut single_attempt;
+        let (operation, retry) = match mode {
+            TransitDecryptMode::Required => ("vault_transit_decrypt", &self.retry),
+            TransitDecryptMode::BucketKeyReopen => {
+                single_attempt = self.retry.clone();
+                single_attempt.max_attempts = 1;
+                ("vault_transit_reopen_bucket_key", &single_attempt)
+            }
+        };
 
-        let response = self
-            .run("vault_transit_decrypt", OpClass::ReadIdempotent, move || async move {
-                let vault = self.vault().map_err(AttemptError::fatal)?;
-                let mut builder = DecryptDataRequestBuilder::default();
-                if let Some(aad) = aad {
-                    builder.associated_data(aad);
-                }
-                data::decrypt(&vault.client, &self.config.mount_path, key_id, ciphertext, Some(&mut builder))
-                    .await
-                    .map_err(|e| AttemptError::from_vaultrs(e, |e| Self::map_vault_error(key_id, e, "decrypt")))
-            })
-            .await?;
+        let response = policy::execute(operation, OpClass::ReadIdempotent, retry, &self.cancel, move || async move {
+            let vault = self.vault().map_err(AttemptError::fatal)?;
+            let mut builder = DecryptDataRequestBuilder::default();
+            if let Some(aad) = aad {
+                builder.associated_data(aad);
+            }
+            data::decrypt(&vault.client, &self.config.mount_path, key_id, ciphertext, Some(&mut builder))
+                .await
+                .map_err(|e| AttemptError::from_vaultrs(e, |e| Self::map_vault_error(key_id, e, "decrypt")))
+        })
+        .await?;
 
         BASE64
             .decode_to_vec(response.plaintext)
@@ -1135,6 +1152,10 @@ impl VaultTransitKmsClient {
         request: &DecryptRequest,
         _context: Option<&OperationContext>,
     ) -> Result<(Vec<u8>, String)> {
+        self.decrypt_with_mode(request, TransitDecryptMode::Required).await
+    }
+
+    async fn decrypt_with_mode(&self, request: &DecryptRequest, mode: TransitDecryptMode) -> Result<(Vec<u8>, String)> {
         let envelope: DataKeyEnvelope = serde_json::from_slice(&request.ciphertext)
             .map_err(|e| KmsError::cryptographic_error("parse", format!("Failed to parse data key envelope: {e}")))?;
 
@@ -1153,7 +1174,7 @@ impl VaultTransitKmsClient {
         let encrypted_key = std::str::from_utf8(&envelope.encrypted_key)
             .map_err(|e| KmsError::cryptographic_error("utf8", format!("Invalid Transit ciphertext: {e}")))?;
         match self
-            .transit_decrypt(&envelope.master_key_id, encrypted_key, &envelope.encryption_context)
+            .transit_decrypt(&envelope.master_key_id, encrypted_key, &envelope.encryption_context, mode)
             .await
         {
             Ok(plaintext) => Ok((plaintext, envelope.master_key_id)),
@@ -1257,7 +1278,12 @@ impl VaultTransitKmsClient {
 
             let plaintext_key = Zeroizing::new(
                 match self
-                    .transit_decrypt(&envelope.master_key_id, source_ciphertext, &envelope.encryption_context)
+                    .transit_decrypt(
+                        &envelope.master_key_id,
+                        source_ciphertext,
+                        &envelope.encryption_context,
+                        TransitDecryptMode::Required,
+                    )
                     .await
                 {
                     Ok(plaintext) => plaintext,
@@ -1757,6 +1783,18 @@ impl KmsBackend for VaultTransitKmsBackend {
             key_id,
             encryption_algorithm: Some("vault-transit".to_string()),
         })
+    }
+
+    async fn reopen_bucket_key(&self, request: DecryptRequest) -> Result<Vec<u8>> {
+        // This budget includes backend admission. Timing out a speculative read
+        // isn't the same as Vault exceeding its normal connection timeout.
+        let (plaintext, _) = tokio::time::timeout(
+            BUCKET_KEY_REOPEN_DEADLINE,
+            self.client.decrypt_with_mode(&request, TransitDecryptMode::BucketKeyReopen),
+        )
+        .await
+        .map_err(|_| KmsError::operation_timed_out("Vault Transit Bucket Key reopen deadline exceeded"))??;
+        Ok(plaintext)
     }
 
     async fn rewrap_data_key(&self, request: RewrapDataKeyRequest) -> Result<RewrapDataKeyResponse> {
@@ -3704,6 +3742,143 @@ mod tests {
                 .is_err()
         );
         assert_eq!(vault.requests().len(), 9, "a denied write must not try to reopen the previous key");
+    }
+
+    #[tokio::test]
+    async fn idle_bucket_key_skips_reopen_near_idle_deadline() {
+        assert_idle_bucket_key_skips_reopen_near_deadline(0, Duration::from_secs(10 * 60 - 15)).await;
+    }
+
+    #[tokio::test]
+    async fn idle_bucket_key_skips_reopen_near_absolute_deadline() {
+        assert_idle_bucket_key_skips_reopen_near_deadline(5, Duration::from_secs(5 * 60 - 15)).await;
+    }
+
+    async fn assert_idle_bucket_key_skips_reopen_near_deadline(bursts: usize, final_gap: Duration) {
+        let metadata = TransitKeyMetadata::from_create_request(&CreateKeyRequest::default());
+        let plaintext = BASE64.encode_to_string([0x72; 32]);
+        let mut responses = vec![
+            ScriptedResponse::ok(metadata_read_data(&metadata)),
+            ScriptedResponse::ok(serde_json::json!({ "ciphertext": "vault:v1:fixture-first" })),
+        ];
+        for _ in 0..bursts {
+            responses.push(ScriptedResponse::ok(serde_json::json!({ "ciphertext": "vault:v1:fixture-unused" })));
+            responses.push(ScriptedResponse::ok(serde_json::json!({ "plaintext": plaintext })));
+        }
+        responses.push(ScriptedResponse::ok(serde_json::json!({ "ciphertext": "vault:v1:fixture-replacement" })));
+        responses.push(ScriptedResponse::ok(serde_json::json!({ "plaintext": plaintext })));
+        let (vault, client) = scripted_client(responses).await;
+        let manager = crate::KmsManager::new(
+            Arc::new(VaultTransitKmsBackend { client }),
+            KmsConfig {
+                backend: crate::config::KmsBackend::VaultTransit,
+                ..Default::default()
+            },
+        )
+        .with_idle_bucket_keys();
+        let cache = manager.bucket_keys().clone();
+        let service = crate::service::ObjectEncryptionService::new(manager);
+        let context = crate::types::ObjectEncryptionContext::new("fixture-bucket".to_owned(), String::new())
+            .with_encryption_context("aws:s3:arn".to_owned(), "arn:aws:s3:::fixture-bucket".to_owned());
+        let write = || service.bucket_key_for_write("wired-key", Some("writer"), &context);
+
+        let mut first = write().await.expect("initial bucket key");
+        first.mark_wrapped();
+        for _ in 0..bursts {
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(5 * 60)).await;
+            tokio::time::resume();
+            cache.drop_open_idle_material();
+            let mut reopened = write().await.expect("reopen the key well within its lifetime");
+            assert_eq!(reopened.wrapped, first.wrapped);
+            reopened.mark_wrapped();
+        }
+
+        tokio::time::pause();
+        tokio::time::advance(final_gap).await;
+        tokio::time::resume();
+        cache.drop_open_idle_material();
+        let before = vault.requests().len();
+        let (one, two) = tokio::join!(write(), write());
+        let one = one.expect("reserve a new key near the old deadline");
+        let two = two.expect("share the replacement key");
+        assert_eq!(vault.requests()[before..], ["POST /v1/transit/encrypt/wired-key"]);
+        let envelope: DataKeyEnvelope = serde_json::from_slice(&one.wrapped).expect("replacement key envelope");
+        assert_eq!(envelope.encrypted_key, b"vault:v1:fixture-replacement");
+        assert_eq!(one.wrapped, two.wrapped);
+        assert_ne!(one.nonce, two.nonce);
+    }
+
+    #[tokio::test]
+    async fn idle_bucket_key_hung_reopen_does_not_block_waiting_writes() {
+        assert_idle_bucket_key_reopen_fallback(ScriptedResponse::Stall).await;
+    }
+
+    #[tokio::test]
+    async fn idle_bucket_key_reopen_does_not_retry_transient_status() {
+        for status in [429, 503] {
+            assert_idle_bucket_key_reopen_fallback(ScriptedResponse::error(status, "fixture transient error")).await;
+        }
+    }
+
+    async fn assert_idle_bucket_key_reopen_fallback(reopen_failure: ScriptedResponse) {
+        let metadata = TransitKeyMetadata::from_create_request(&CreateKeyRequest::default());
+        let plaintext = BASE64.encode_to_string([0x72; 32]);
+        let (vault, client) = scripted_client(vec![
+            ScriptedResponse::ok(metadata_read_data(&metadata)),
+            ScriptedResponse::ok(serde_json::json!({ "ciphertext": "vault:v1:fixture-first" })),
+            ScriptedResponse::ok(serde_json::json!({ "ciphertext": "vault:v1:fixture-refresh" })),
+            reopen_failure,
+            ScriptedResponse::error(429, "fixture read throttled"),
+            ScriptedResponse::ok(serde_json::json!({ "plaintext": plaintext })),
+        ])
+        .await;
+        let manager = crate::KmsManager::new(
+            Arc::new(VaultTransitKmsBackend { client }),
+            KmsConfig {
+                backend: crate::config::KmsBackend::VaultTransit,
+                ..Default::default()
+            },
+        )
+        .with_idle_bucket_keys();
+        let cache = manager.bucket_keys().clone();
+        let service = crate::service::ObjectEncryptionService::new(manager);
+        let context = crate::types::ObjectEncryptionContext::new("fixture-bucket".to_owned(), String::new())
+            .with_encryption_context("aws:s3:arn".to_owned(), "arn:aws:s3:::fixture-bucket".to_owned());
+        let mut first = service
+            .bucket_key_for_write("wired-key", Some("writer"), &context)
+            .await
+            .expect("first write");
+        first.mark_wrapped();
+        cache.drop_open_idle_material();
+
+        // Both reservations must finish well before the Vault client's ordinary 5s attempt timeout,
+        // even if the scripted server never answers the optional decrypt.
+        let (one, two) = tokio::time::timeout(Duration::from_secs(1), async {
+            tokio::join!(
+                service.bucket_key_for_write("wired-key", Some("writer"), &context),
+                service.bucket_key_for_write("wired-key", Some("writer"), &context),
+            )
+        })
+        .await
+        .expect("optional decrypt must not hold the write cohort for the normal Vault timeout");
+        let one = one.expect("first waiting write");
+        let two = two.expect("second waiting write");
+        let envelope: DataKeyEnvelope = serde_json::from_slice(&one.wrapped).expect("fresh key envelope");
+        assert_eq!(envelope.encrypted_key, b"vault:v1:fixture-refresh");
+        assert_eq!(one.wrapped, two.wrapped, "the write cohort shares the fresh key");
+        assert_ne!(one.nonce, two.nonce);
+        let requests = vault.requests();
+        assert_eq!(requests.len(), 4, "{requests:?}");
+        assert_eq!(requests[2], "POST /v1/transit/encrypt/wired-key");
+        assert_eq!(requests[3], "POST /v1/transit/decrypt/wired-key");
+
+        let read = service
+            .bucket_key_for_read("wired-key", Some("reader"), &first.wrapped, &context)
+            .await
+            .expect("required decrypt still retries a transient read failure");
+        assert_eq!(read.plaintext_key, [0x72; 32]);
+        assert_eq!(vault.requests()[4..], ["POST /v1/transit/decrypt/wired-key"; 2]);
     }
 
     #[tokio::test]
