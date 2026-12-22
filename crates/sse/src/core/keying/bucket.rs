@@ -105,7 +105,7 @@ pub(crate) async fn wrap_object_dek(
 ) -> Result<(DataKey, Vec<u8>), SseError> {
     let context = bucket_context(bucket, provided)?;
     let aad = object_aad(&context, object, key_id)?;
-    let mut write = service
+    let write = service
         .bucket_key_for_write(key_id, requester, &context)
         .await
         .map_err(kms_operation_error)?;
@@ -124,9 +124,7 @@ pub(crate) async fn wrap_object_dek(
         tag: &tag,
         wrapped_bucket_key: &write.wrapped,
     };
-    let wrapped = envelope.with_wrapped_key(&write.wrapped)?;
-    write.mark_wrapped();
-    Ok((dek, wrapped))
+    Ok((dek, envelope.with_wrapped_key(&write.wrapped)?))
 }
 
 pub(crate) async fn unwrap_object_dek(

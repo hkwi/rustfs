@@ -3661,7 +3661,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn idle_bucket_key_rechecks_vault_and_shares_one_cold_read_unwrap() {
+    async fn retained_bucket_key_rechecks_vault_and_shares_one_cold_read_unwrap() {
         let metadata = TransitKeyMetadata::from_create_request(&CreateKeyRequest::default());
         let plaintext = BASE64.encode_to_string([0x72; 32]);
         let (vault, client) = scripted_client(vec![
@@ -3683,23 +3683,24 @@ mod tests {
                 ..Default::default()
             },
         )
-        .with_idle_bucket_keys();
+        .with_retained_bucket_keys();
         let cache = manager.bucket_keys().clone();
         let service = crate::service::ObjectEncryptionService::new(manager);
         let context = crate::types::ObjectEncryptionContext::new("fixture-bucket".to_owned(), String::new())
             .with_encryption_context("aws:s3:arn".to_owned(), "arn:aws:s3:::fixture-bucket".to_owned());
 
-        let mut first = service
+        let first = service
             .bucket_key_for_write("wired-key", Some("writer"), &context)
             .await
             .expect("first write");
-        first.mark_wrapped();
-        cache.drop_open_idle_material();
-        let mut next = service
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(30 * 60)).await;
+        tokio::time::resume();
+        cache.drop_open_write_material();
+        let next = service
             .bucket_key_for_write("wired-key", Some("writer"), &context)
             .await
             .expect("revalidated write");
-        next.mark_wrapped();
         assert_eq!(first.wrapped, next.wrapped);
         assert_ne!(first.nonce, next.nonce);
         let write_requests = vault.requests();
@@ -3717,24 +3718,23 @@ mod tests {
         assert_eq!(read_requests.len(), write_requests.len() + 1, "two objects should cause one cold unwrap");
         assert!(read_requests[4].contains("/transit/decrypt/"));
 
-        cache.drop_open_idle_material();
-        let mut fallback = service
+        cache.drop_open_write_material();
+        let fallback = service
             .bucket_key_for_write("wired-key", Some("writer"), &context)
             .await
             .expect("a denied optional decrypt must preserve the successful new write");
         let fallback_envelope: DataKeyEnvelope = serde_json::from_slice(&fallback.wrapped).expect("fresh key envelope");
         assert_eq!(fallback_envelope.encrypted_key, "vault:v1:fixture-write-only".as_bytes());
         assert_eq!(fallback.nonce, [0; 12], "the fallback is a new Bucket Key, not the rejected candidate");
-        fallback.mark_wrapped();
         assert_eq!(vault.requests().len(), 7);
 
-        cache.drop_open_idle_material();
+        cache.drop_open_write_material();
         let rotated = service
             .bucket_key_for_write("wired-key", Some("writer"), &context)
             .await
             .expect("write with current version");
         assert_ne!(rotated.wrapped, fallback.wrapped);
-        cache.drop_open_idle_material();
+        cache.drop_open_write_material();
         assert!(
             service
                 .bucket_key_for_write("wired-key", Some("writer"), &context)
@@ -3745,83 +3745,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn idle_bucket_key_skips_reopen_near_idle_deadline() {
-        assert_idle_bucket_key_skips_reopen_near_deadline(0, Duration::from_secs(10 * 60 - 15)).await;
+    async fn retained_bucket_key_hung_reopen_does_not_block_waiting_writes() {
+        assert_retained_bucket_key_reopen_fallback(ScriptedResponse::Stall).await;
     }
 
     #[tokio::test]
-    async fn idle_bucket_key_skips_reopen_near_absolute_deadline() {
-        assert_idle_bucket_key_skips_reopen_near_deadline(5, Duration::from_secs(5 * 60 - 15)).await;
-    }
-
-    async fn assert_idle_bucket_key_skips_reopen_near_deadline(bursts: usize, final_gap: Duration) {
-        let metadata = TransitKeyMetadata::from_create_request(&CreateKeyRequest::default());
-        let plaintext = BASE64.encode_to_string([0x72; 32]);
-        let mut responses = vec![
-            ScriptedResponse::ok(metadata_read_data(&metadata)),
-            ScriptedResponse::ok(serde_json::json!({ "ciphertext": "vault:v1:fixture-first" })),
-        ];
-        for _ in 0..bursts {
-            responses.push(ScriptedResponse::ok(serde_json::json!({ "ciphertext": "vault:v1:fixture-unused" })));
-            responses.push(ScriptedResponse::ok(serde_json::json!({ "plaintext": plaintext })));
-        }
-        responses.push(ScriptedResponse::ok(serde_json::json!({ "ciphertext": "vault:v1:fixture-replacement" })));
-        responses.push(ScriptedResponse::ok(serde_json::json!({ "plaintext": plaintext })));
-        let (vault, client) = scripted_client(responses).await;
-        let manager = crate::KmsManager::new(
-            Arc::new(VaultTransitKmsBackend { client }),
-            KmsConfig {
-                backend: crate::config::KmsBackend::VaultTransit,
-                ..Default::default()
-            },
-        )
-        .with_idle_bucket_keys();
-        let cache = manager.bucket_keys().clone();
-        let service = crate::service::ObjectEncryptionService::new(manager);
-        let context = crate::types::ObjectEncryptionContext::new("fixture-bucket".to_owned(), String::new())
-            .with_encryption_context("aws:s3:arn".to_owned(), "arn:aws:s3:::fixture-bucket".to_owned());
-        let write = || service.bucket_key_for_write("wired-key", Some("writer"), &context);
-
-        let mut first = write().await.expect("initial bucket key");
-        first.mark_wrapped();
-        for _ in 0..bursts {
-            tokio::time::pause();
-            tokio::time::advance(Duration::from_secs(5 * 60)).await;
-            tokio::time::resume();
-            cache.drop_open_idle_material();
-            let mut reopened = write().await.expect("reopen the key well within its lifetime");
-            assert_eq!(reopened.wrapped, first.wrapped);
-            reopened.mark_wrapped();
-        }
-
-        tokio::time::pause();
-        tokio::time::advance(final_gap).await;
-        tokio::time::resume();
-        cache.drop_open_idle_material();
-        let before = vault.requests().len();
-        let (one, two) = tokio::join!(write(), write());
-        let one = one.expect("reserve a new key near the old deadline");
-        let two = two.expect("share the replacement key");
-        assert_eq!(vault.requests()[before..], ["POST /v1/transit/encrypt/wired-key"]);
-        let envelope: DataKeyEnvelope = serde_json::from_slice(&one.wrapped).expect("replacement key envelope");
-        assert_eq!(envelope.encrypted_key, b"vault:v1:fixture-replacement");
-        assert_eq!(one.wrapped, two.wrapped);
-        assert_ne!(one.nonce, two.nonce);
-    }
-
-    #[tokio::test]
-    async fn idle_bucket_key_hung_reopen_does_not_block_waiting_writes() {
-        assert_idle_bucket_key_reopen_fallback(ScriptedResponse::Stall).await;
-    }
-
-    #[tokio::test]
-    async fn idle_bucket_key_reopen_does_not_retry_transient_status() {
+    async fn retained_bucket_key_reopen_does_not_retry_transient_status() {
         for status in [429, 503] {
-            assert_idle_bucket_key_reopen_fallback(ScriptedResponse::error(status, "fixture transient error")).await;
+            assert_retained_bucket_key_reopen_fallback(ScriptedResponse::error(status, "fixture transient error")).await;
         }
     }
 
-    async fn assert_idle_bucket_key_reopen_fallback(reopen_failure: ScriptedResponse) {
+    async fn assert_retained_bucket_key_reopen_fallback(reopen_failure: ScriptedResponse) {
         let metadata = TransitKeyMetadata::from_create_request(&CreateKeyRequest::default());
         let plaintext = BASE64.encode_to_string([0x72; 32]);
         let (vault, client) = scripted_client(vec![
@@ -3840,17 +3775,16 @@ mod tests {
                 ..Default::default()
             },
         )
-        .with_idle_bucket_keys();
+        .with_retained_bucket_keys();
         let cache = manager.bucket_keys().clone();
         let service = crate::service::ObjectEncryptionService::new(manager);
         let context = crate::types::ObjectEncryptionContext::new("fixture-bucket".to_owned(), String::new())
             .with_encryption_context("aws:s3:arn".to_owned(), "arn:aws:s3:::fixture-bucket".to_owned());
-        let mut first = service
+        let first = service
             .bucket_key_for_write("wired-key", Some("writer"), &context)
             .await
             .expect("first write");
-        first.mark_wrapped();
-        cache.drop_open_idle_material();
+        cache.drop_open_write_material();
 
         // Both reservations must finish well before the Vault client's ordinary 5s attempt timeout,
         // even if the scripted server never answers the optional decrypt.

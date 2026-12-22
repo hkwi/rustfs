@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Short-lived Vault bucket-key reuse, owned by the active KMS manager.
+//! Process-local Vault bucket-key reuse, owned by the active KMS manager.
 
 use crate::config::KmsBackend;
 use crate::encryption::dek::DataKeyEnvelope;
@@ -22,7 +22,7 @@ use crate::types::{ObjectEncryptionContext, RewrapDataKeyResponse};
 use moka::future::Cache;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 use tokio::sync::OnceCell;
 use tokio::time::Instant;
@@ -30,9 +30,7 @@ use tokio::time::Instant;
 const BUCKET_KEY_TTL: Duration = Duration::from_secs(60);
 const MAX_BUCKET_KEYS: u64 = 1024;
 const MAX_WRAPS: u64 = 1 << 20;
-const WRITE_IDLE: Duration = Duration::from_secs(10 * 60);
-const WRITE_MAX_AGE: Duration = Duration::from_secs(30 * 60);
-const ENV_WRITE_IDLE_REUSE: &str = "RUSTFS_KMS_BUCKET_KEY_IDLE_REUSE";
+const ENV_WRITE_REUSE: &str = "RUSTFS_KMS_BUCKET_KEY_WRITE_REUSE";
 
 #[derive(Clone, Hash, PartialEq, Eq)]
 struct Scope {
@@ -66,57 +64,28 @@ fn reserve_nonce(wraps: &AtomicU64) -> Option<[u8; 12]> {
 type WriteSlot = Arc<OnceCell<Result<BucketKey>>>;
 type ReservedWriteKey = (DataKey, Vec<u8>, [u8; 12]);
 
-/// A single write reservation. Record success only once the object key has been wrapped.
+/// A single write reservation with a nonce unique to this wrapping key.
 pub struct BucketKeyWrite {
     pub data_key: DataKey,
     pub wrapped: Vec<u8>,
     pub nonce: [u8; 12],
-    candidate: Option<Arc<WriteCandidate>>,
-}
-
-impl BucketKeyWrite {
-    pub fn mark_wrapped(&mut self) {
-        if let Some(candidate) = self.candidate.take()
-            && let Ok(mut last_wrap) = candidate.last_wrap.lock()
-        {
-            *last_wrap = Instant::now();
-        }
-    }
 }
 
 struct WriteCandidate {
     wrapped: Vec<u8>,
-    created: Instant,
-    last_wrap: Mutex<Instant>,
     wraps: AtomicU64,
 }
 
 impl WriteCandidate {
-    fn new(wrapped: Vec<u8>, created: Instant) -> Self {
+    fn new(wrapped: Vec<u8>) -> Self {
         Self {
             wrapped,
-            created,
-            last_wrap: Mutex::new(created),
             wraps: AtomicU64::new(0),
         }
     }
 
-    fn eligible(&self, now: Instant) -> bool {
-        self.wraps.load(Ordering::Relaxed) < MAX_WRAPS && self.within_time_limits(now)
-    }
-
-    #[cfg(feature = "vault")]
-    fn can_reopen_for_write_window(&self, now: Instant) -> bool {
-        // Do not publish a reopened key that can expire before its shared plaintext window.
-        self.eligible(now + BUCKET_KEY_TTL)
-    }
-
-    fn within_time_limits(&self, now: Instant) -> bool {
-        now.duration_since(self.created) < WRITE_MAX_AGE
-            && self
-                .last_wrap
-                .lock()
-                .is_ok_and(|last| now.saturating_duration_since(*last) < WRITE_IDLE)
+    fn has_wrap_budget(&self) -> bool {
+        self.wraps.load(Ordering::Relaxed) < MAX_WRAPS
     }
 }
 
@@ -135,23 +104,23 @@ impl OpenWriteKey {
         }
     }
 
-    fn within_time_limits(&self, now: Instant) -> bool {
-        now.duration_since(self.validated_at) < BUCKET_KEY_TTL && self.candidate.within_time_limits(now)
+    fn is_validated(&self) -> bool {
+        self.validated_at.elapsed() < BUCKET_KEY_TTL
     }
 
     fn can_reserve(&self) -> bool {
-        self.candidate.wraps.load(Ordering::Relaxed) < MAX_WRAPS && self.within_time_limits(Instant::now())
+        self.candidate.has_wrap_budget() && self.is_validated()
     }
 }
 
-type IdleOpenSlot = Arc<OnceCell<Result<Option<OpenWriteKey>>>>;
+type RetainedOpenSlot = Arc<OnceCell<Result<Option<OpenWriteKey>>>>;
 
-struct IdleWrites {
+struct RetainedWrites {
     candidates: Cache<Scope, Arc<WriteCandidate>>,
-    opened: Cache<Scope, IdleOpenSlot>,
+    opened: Cache<Scope, RetainedOpenSlot>,
 }
 
-impl IdleWrites {
+impl RetainedWrites {
     fn new() -> Self {
         Self {
             candidates: Cache::builder().max_capacity(MAX_BUCKET_KEYS).build(),
@@ -162,7 +131,7 @@ impl IdleWrites {
         }
     }
 
-    async fn open_slot(&self, scope: &Scope, replace: impl FnMut(&IdleOpenSlot) -> bool + Send) -> IdleOpenSlot {
+    async fn open_slot(&self, scope: &Scope, replace: impl FnMut(&RetainedOpenSlot) -> bool + Send) -> RetainedOpenSlot {
         self.opened
             .entry_by_ref(scope)
             .or_insert_with_if(async { Arc::new(OnceCell::new()) }, replace)
@@ -174,7 +143,7 @@ impl IdleWrites {
         &self,
         scope: &Scope,
         generation: &AtomicU64,
-        refresh: impl Fn(Option<Arc<WriteCandidate>>, Instant) -> F + Send + Sync,
+        refresh: impl Fn(Option<Arc<WriteCandidate>>) -> F + Send + Sync,
     ) -> Result<BucketKeyWrite>
     where
         F: Future<Output = Result<OpenWriteKey>> + Send,
@@ -196,7 +165,7 @@ impl IdleWrites {
         &self,
         scope: &Scope,
         generation: &AtomicU64,
-        refresh: &(impl Fn(Option<Arc<WriteCandidate>>, Instant) -> F + Send + Sync),
+        refresh: &(impl Fn(Option<Arc<WriteCandidate>>) -> F + Send + Sync),
     ) -> Result<Option<BucketKeyWrite>>
     where
         F: Future<Output = Result<OpenWriteKey>> + Send,
@@ -218,9 +187,8 @@ impl IdleWrites {
                     if scope.generation != generation.load(Ordering::Acquire) {
                         return Ok(None);
                     }
-                    let now = Instant::now();
-                    let previous = previous.filter(|key| key.eligible(now));
-                    let opened = refresh(previous.clone(), now).await?;
+                    let previous = previous.filter(|key| key.has_wrap_budget());
+                    let opened = refresh(previous.clone()).await?;
                     if scope.generation != generation.load(Ordering::Acquire) {
                         return Ok(None);
                     }
@@ -244,18 +212,17 @@ impl IdleWrites {
             if scope.generation != generation.load(Ordering::Acquire) {
                 return Ok(None);
             }
-            if opened.within_time_limits(Instant::now())
+            if opened.is_validated()
                 && let Some(nonce) = reserve_nonce(&opened.candidate.wraps)
             {
                 if scope.generation != generation.load(Ordering::Acquire) {
                     return Ok(None);
                 }
-                if opened.within_time_limits(Instant::now()) {
+                if opened.is_validated() {
                     return Ok(Some(BucketKeyWrite {
                         data_key: opened.data_key.clone(),
                         wrapped: opened.candidate.wrapped.clone(),
                         nonce,
-                        candidate: Some(opened.candidate.clone()),
                     }));
                 }
             }
@@ -269,7 +236,7 @@ impl IdleWrites {
 
 pub(crate) struct BucketKeyCache {
     writes: Cache<Scope, WriteSlot>,
-    idle_writes: Option<IdleWrites>,
+    retained_writes: Option<RetainedWrites>,
     reads: Cache<(Scope, Vec<u8>), DataKey>,
     generation: AtomicU64,
 }
@@ -302,16 +269,16 @@ impl Default for BucketKeyRewrapCache {
 
 impl BucketKeyCache {
     pub(crate) fn new() -> Self {
-        Self::with_idle_reuse(rustfs_utils::get_env_bool(ENV_WRITE_IDLE_REUSE, false))
+        Self::with_write_reuse(rustfs_utils::get_env_bool(ENV_WRITE_REUSE, false))
     }
 
-    pub(crate) fn with_idle_reuse(enabled: bool) -> Self {
+    pub(crate) fn with_write_reuse(enabled: bool) -> Self {
         Self {
             writes: Cache::builder()
                 .max_capacity(MAX_BUCKET_KEYS)
                 .time_to_live(BUCKET_KEY_TTL)
                 .build(),
-            idle_writes: enabled.then(IdleWrites::new),
+            retained_writes: enabled.then(RetainedWrites::new),
             reads: Cache::builder()
                 .max_capacity(MAX_BUCKET_KEYS)
                 .time_to_live(BUCKET_KEY_TTL)
@@ -321,9 +288,9 @@ impl BucketKeyCache {
     }
 
     #[cfg(all(test, feature = "vault"))]
-    pub(crate) fn drop_open_idle_material(&self) {
-        if let Some(idle) = &self.idle_writes {
-            idle.opened.invalidate_all();
+    pub(crate) fn drop_open_write_material(&self) {
+        if let Some(writes) = &self.retained_writes {
+            writes.opened.invalidate_all();
         }
     }
 
@@ -331,9 +298,9 @@ impl BucketKeyCache {
         // A miss already fetching a key cannot publish to the new generation.
         self.generation.fetch_add(1, Ordering::AcqRel);
         self.writes.invalidate_all();
-        if let Some(idle) = &self.idle_writes {
-            idle.candidates.invalidate_all();
-            idle.opened.invalidate_all();
+        if let Some(writes) = &self.retained_writes {
+            writes.candidates.invalidate_all();
+            writes.opened.invalidate_all();
         }
         self.reads.invalidate_all();
     }
@@ -470,12 +437,12 @@ impl ObjectEncryptionService {
         let cache = self.kms_manager.bucket_keys();
         let scope = cache.scope(key_id, requester, context);
         let key_id = Some(key_id.to_owned());
-        if let Some(idle) = &cache.idle_writes
+        if let Some(writes) = &cache.retained_writes
             && requester.is_some_and(|account| !account.is_empty())
         {
             let key_id = &key_id;
-            return idle
-                .reserve(&scope, &cache.generation, |previous, now| async move {
+            return writes
+                .reserve(&scope, &cache.generation, |previous| async move {
                     // Match the existing write permission check and obtain the version
                     // Vault uses for new writes, not just a successful decrypt.
                     let (fresh, wrapped) = self.create_data_key(key_id, context).await?;
@@ -483,18 +450,15 @@ impl ObjectEncryptionService {
                     let fresh_validated_at = Instant::now();
                     #[cfg(feature = "vault")]
                     if let Some(previous) = previous.filter(|key| {
-                        key.can_reopen_for_write_window(Instant::now())
-                            && crate::backends::vault_transit::same_write_version(&key.wrapped, &wrapped)
+                        key.has_wrap_budget() && crate::backends::vault_transit::same_write_version(&key.wrapped, &wrapped)
                     }) && let Ok(data_key) = self.reopen_bucket_key(&previous.wrapped, context).await
+                        && previous.has_wrap_budget()
                     {
-                        let opened = OpenWriteKey::new(previous, data_key, Instant::now());
-                        if opened.candidate.can_reopen_for_write_window(opened.validated_at) {
-                            return Ok(opened);
-                        }
+                        return Ok(OpenWriteKey::new(previous, data_key, Instant::now()));
                     }
                     #[cfg(not(feature = "vault"))]
                     let _ = previous;
-                    Ok(OpenWriteKey::new(Arc::new(WriteCandidate::new(wrapped, now)), fresh, fresh_validated_at))
+                    Ok(OpenWriteKey::new(Arc::new(WriteCandidate::new(wrapped)), fresh, fresh_validated_at))
                 })
                 .await;
         }
@@ -512,7 +476,6 @@ impl ObjectEncryptionService {
             data_key,
             wrapped,
             nonce,
-            candidate: None,
         })
     }
 
@@ -574,38 +537,38 @@ mod tests {
         }
     }
 
-    fn fixture_idle_scope() -> Scope {
-        BucketKeyCache::with_idle_reuse(false).scope(
+    fn fixture_write_scope() -> Scope {
+        BucketKeyCache::with_write_reuse(false).scope(
             "test-key",
             Some("test-writer"),
             &ObjectEncryptionContext::new("test-bucket".into(), String::new()),
         )
     }
 
-    fn fixture_opened_key(id: u8, candidate: Option<Arc<WriteCandidate>>, created: Instant) -> OpenWriteKey {
+    fn fixture_opened_key(id: u8, candidate: Option<Arc<WriteCandidate>>) -> OpenWriteKey {
         let fixture = fixture_key(id, 0);
         OpenWriteKey::new(
-            candidate.unwrap_or_else(|| Arc::new(WriteCandidate::new(fixture.wrapped, created))),
+            candidate.unwrap_or_else(|| Arc::new(WriteCandidate::new(fixture.wrapped))),
             fixture.data_key,
             Instant::now(),
         )
     }
 
     #[tokio::test(start_paused = true)]
-    async fn idle_bucket_key_slow_refresh_shares_key_and_starts_ttl_at_validation() {
-        let idle = IdleWrites::new();
-        let scope = fixture_idle_scope();
+    async fn retained_bucket_key_slow_refresh_shares_key_and_starts_ttl_at_validation() {
+        let writes = RetainedWrites::new();
+        let scope = fixture_write_scope();
         let generation = AtomicU64::new(0);
         let calls = AtomicUsize::new(0);
-        let refresh = |_, now| {
+        let refresh = |_| {
             calls.fetch_add(1, Ordering::Relaxed);
             async move {
                 tokio::time::sleep(BUCKET_KEY_TTL + Duration::from_secs(1)).await;
-                Ok(fixture_opened_key(1, None, now))
+                Ok(fixture_opened_key(1, None))
             }
         };
 
-        let (one, two) = tokio::join!(idle.reserve(&scope, &generation, refresh), idle.reserve(&scope, &generation, refresh));
+        let (one, two) = tokio::join!(writes.reserve(&scope, &generation, refresh), writes.reserve(&scope, &generation, refresh));
         let one = one.expect("a slow successful refresh must return a write reservation");
         let two = two.expect("the waiter's reservation must also succeed");
         assert_eq!(one.wrapped, two.wrapped);
@@ -613,83 +576,91 @@ mod tests {
         assert_eq!(calls.load(Ordering::Relaxed), 1, "both writes share the successful refresh");
 
         tokio::time::advance(BUCKET_KEY_TTL - Duration::from_secs(1)).await;
-        idle.reserve(&scope, &generation, refresh)
+        writes
+            .reserve(&scope, &generation, refresh)
             .await
             .expect("reuse still-valid material");
         assert_eq!(calls.load(Ordering::Relaxed), 1);
         tokio::time::advance(Duration::from_secs(1)).await;
-        idle.reserve(&scope, &generation, refresh)
+        writes
+            .reserve(&scope, &generation, refresh)
             .await
             .expect("refresh at the fixed deadline");
         assert_eq!(calls.load(Ordering::Relaxed), 2, "a cache hit must not extend validation");
     }
 
     #[tokio::test(start_paused = true)]
-    async fn idle_bucket_key_survives_write_bursts_but_not_absolute_limit() {
-        let idle = IdleWrites::new();
-        let scope = fixture_idle_scope();
+    async fn retained_bucket_key_reuses_the_same_parent_across_write_gaps() {
+        let writes = RetainedWrites::new();
+        let scope = fixture_write_scope();
         let generation = AtomicU64::new(0);
         let mut nonces = Vec::new();
-        for step in 0..=6 {
-            if step > 0 {
-                tokio::time::advance(Duration::from_secs(5 * 60)).await;
-            }
-            let mut reservation = idle
-                .reserve(&scope, &generation, |previous, now| async move {
-                    assert_eq!(previous.is_some(), (1..6).contains(&step));
-                    let id = if step == 6 { 2 } else { 1 };
-                    Ok(fixture_opened_key(id, previous, now))
+        for gap_minutes in [0, 5, 30, 24 * 60] {
+            tokio::time::advance(Duration::from_secs(gap_minutes * 60)).await;
+            let reservation = writes
+                .reserve(&scope, &generation, |previous| async move {
+                    assert_eq!(previous.is_some(), gap_minutes != 0);
+                    Ok(fixture_opened_key(1, previous))
                 })
                 .await
-                .expect("reserve for this write burst");
-            assert_eq!(reservation.wrapped, [if step == 6 { 2 } else { 1 }]);
-            if step != 6 {
-                assert!(!nonces.contains(&reservation.nonce));
-                nonces.push(reservation.nonce);
-            }
-            reservation.mark_wrapped();
+                .expect("reserve after this gap");
+            assert_eq!(reservation.wrapped, [1]);
+            assert!(!nonces.contains(&reservation.nonce));
+            nonces.push(reservation.nonce);
         }
     }
 
     #[tokio::test(start_paused = true)]
-    async fn idle_bucket_key_failed_wrap_does_not_extend_idle_deadline() {
-        let idle = IdleWrites::new();
-        let scope = fixture_idle_scope();
+    async fn retained_bucket_key_rolls_over_when_its_wrap_budget_is_exhausted() {
+        let writes = RetainedWrites::new();
+        let scope = fixture_write_scope();
         let generation = AtomicU64::new(0);
-        let create = |previous: Option<Arc<WriteCandidate>>, now| async move {
-            Ok(fixture_opened_key(if previous.is_some() { 1 } else { 2 }, previous, now))
+        writes
+            .reserve(&scope, &generation, |_| async { Ok(fixture_opened_key(1, None)) })
+            .await
+            .expect("reserve the initial key");
+        let candidate = writes.candidates.get(&scope).await.expect("retained candidate");
+        candidate.wraps.store(MAX_WRAPS - 1, Ordering::Relaxed);
+
+        let last = writes
+            .reserve(&scope, &generation, |_| async { panic!("the old key has one wrap left") })
+            .await
+            .expect("reserve the last wrap for the old key");
+        assert_eq!(last.wrapped, [1]);
+        assert_eq!(last.nonce[4..], (MAX_WRAPS - 1).to_be_bytes());
+
+        tokio::time::advance(BUCKET_KEY_TTL).await;
+        let calls = AtomicUsize::new(0);
+        let refresh = |previous: Option<Arc<WriteCandidate>>| {
+            assert!(previous.is_none(), "an exhausted key must not be reopened");
+            calls.fetch_add(1, Ordering::Relaxed);
+            async { Ok(fixture_opened_key(2, None)) }
         };
-        let mut first = idle.reserve(&scope, &generation, create).await.expect("initial key");
-        first.mark_wrapped();
-        tokio::time::advance(WRITE_IDLE / 2).await;
-        let failed = idle.reserve(&scope, &generation, create).await.expect("write reservation");
-        assert_eq!(first.wrapped, failed.wrapped);
-        drop(failed);
-        tokio::time::advance(WRITE_IDLE / 2).await;
-        idle.reserve(&scope, &generation, |previous, now| async move {
-            assert!(previous.is_none(), "reservation without a completed wrap must not extend idle reuse");
-            create(previous, now).await
-        })
-        .await
-        .expect("new key at the idle boundary");
+        let (one, two) = tokio::join!(writes.reserve(&scope, &generation, refresh), writes.reserve(&scope, &generation, refresh));
+        let one = one.expect("first write after rollover");
+        let two = two.expect("second write after rollover");
+        assert_eq!(one.wrapped, [2]);
+        assert_eq!(two.wrapped, one.wrapped);
+        assert_ne!(one.nonce, two.nonce);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
     }
 
     #[tokio::test]
-    async fn idle_bucket_key_retries_refresh_invalidation_once_in_the_current_generation() {
+    async fn retained_bucket_key_retries_refresh_invalidation_once_in_the_current_generation() {
         for invalidate_again in [false, true] {
-            let idle = IdleWrites::new();
-            let scope = fixture_idle_scope();
+            let writes = RetainedWrites::new();
+            let scope = fixture_write_scope();
             let generation = AtomicU64::new(0);
             let calls = AtomicUsize::new(0);
-            let result = idle
-                .reserve(&scope, &generation, |previous, now| {
+            let result = writes
+                .reserve(&scope, &generation, |previous| {
                     let call = calls.fetch_add(1, Ordering::Relaxed);
                     if call == 0 || invalidate_again {
                         generation.fetch_add(1, Ordering::Release);
                     }
                     async move {
                         assert!(previous.is_none(), "the prior generation must not supply a candidate");
-                        Ok(fixture_opened_key(if call == 0 { 1 } else { 2 }, None, now))
+                        Ok(fixture_opened_key(if call == 0 { 1 } else { 2 }, None))
                     }
                 })
                 .await;
@@ -702,41 +673,41 @@ mod tests {
             }
             assert_eq!(calls.load(Ordering::Relaxed), 2);
             assert!(
-                idle.candidates.get(&scope).await.is_none(),
+                writes.candidates.get(&scope).await.is_none(),
                 "the old generation must not publish a candidate"
             );
         }
     }
 
     #[tokio::test]
-    async fn idle_bucket_key_completes_in_flight_write_without_readmitting_an_evicted_candidate() {
-        let idle = IdleWrites::new();
-        let scope = fixture_idle_scope();
+    async fn retained_bucket_key_completes_in_flight_write_without_readmitting_an_evicted_candidate() {
+        let writes = RetainedWrites::new();
+        let scope = fixture_write_scope();
         let generation = AtomicU64::new(0);
-        let first = idle
-            .reserve(&scope, &generation, |_, now| async move { Ok(fixture_opened_key(1, None, now)) })
+        let first = writes
+            .reserve(&scope, &generation, |_| async move { Ok(fixture_opened_key(1, None)) })
             .await
             .expect("initial write");
-        idle.opened.invalidate(&scope).await;
-        let idle_ref = &idle;
+        writes.opened.invalidate(&scope).await;
+        let writes_ref = &writes;
         let scope_ref = &scope;
-        let next = idle
-            .reserve(&scope, &generation, |previous, now| async move {
+        let next = writes
+            .reserve(&scope, &generation, |previous| async move {
                 let previous = previous.expect("retained candidate");
-                idle_ref.candidates.invalidate(scope_ref).await;
-                idle_ref.opened.invalidate(scope_ref).await;
-                Ok(fixture_opened_key(1, Some(previous), now))
+                writes_ref.candidates.invalidate(scope_ref).await;
+                writes_ref.opened.invalidate(scope_ref).await;
+                Ok(fixture_opened_key(1, Some(previous)))
             })
             .await
             .expect("an eviction must not fail an already validated write");
         assert_eq!(first.wrapped, next.wrapped);
         assert_ne!(first.nonce, next.nonce);
-        assert!(idle.candidates.get(&scope).await.is_none());
-        assert!(idle.opened.get(&scope).await.is_none());
-        let fresh = idle
-            .reserve(&scope, &generation, |previous, now| async move {
+        assert!(writes.candidates.get(&scope).await.is_none());
+        assert!(writes.opened.get(&scope).await.is_none());
+        let fresh = writes
+            .reserve(&scope, &generation, |previous| async move {
                 assert!(previous.is_none(), "evicted candidate must not be restored");
-                Ok(fixture_opened_key(2, None, now))
+                Ok(fixture_opened_key(2, None))
             })
             .await
             .expect("a later write can create a fresh candidate");
@@ -744,14 +715,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn idle_bucket_key_waiters_share_backend_failure_and_later_write_can_retry() {
-        let idle = IdleWrites::new();
-        let scope = fixture_idle_scope();
+    async fn retained_bucket_key_waiters_share_backend_failure_and_later_write_can_retry() {
+        let writes = RetainedWrites::new();
+        let scope = fixture_write_scope();
         let generation = AtomicU64::new(0);
         let calls = AtomicUsize::new(0);
         let started = tokio::sync::Notify::new();
         let finish = tokio::sync::Notify::new();
-        let refresh = |_, _| async {
+        let refresh = |_| async {
             if calls.fetch_add(1, Ordering::Relaxed) == 0 {
                 started.notify_one();
                 finish.notified().await;
@@ -759,10 +730,10 @@ mod tests {
             Err(KmsError::backend_error("fixture Vault unavailable"))
         };
         let (first, waiting) = tokio::time::timeout(Duration::from_secs(5), async {
-            tokio::join!(idle.reserve(&scope, &generation, refresh), async {
+            tokio::join!(writes.reserve(&scope, &generation, refresh), async {
                 started.notified().await;
                 let mut waiting: Vec<_> = (0..49)
-                    .map(|_| Box::pin(idle.reserve(&scope, &generation, refresh)))
+                    .map(|_| Box::pin(writes.reserve(&scope, &generation, refresh)))
                     .collect();
                 std::future::poll_fn(|cx| {
                     for request in &mut waiting {
@@ -785,8 +756,8 @@ mod tests {
             assert!(matches!(result, Err(KmsError::BackendError { message }) if message == "fixture Vault unavailable"));
         }
         assert_eq!(calls.load(Ordering::Relaxed), 1, "50 waiters must not serialize 50 Vault requests");
-        let recovered = idle
-            .reserve(&scope, &generation, |_, now| async move { Ok(fixture_opened_key(2, None, now)) })
+        let recovered = writes
+            .reserve(&scope, &generation, |_| async move { Ok(fixture_opened_key(2, None)) })
             .await
             .expect("a later write can refresh after the failed cohort");
         assert_eq!(recovered.wrapped, [2]);

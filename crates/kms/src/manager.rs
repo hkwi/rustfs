@@ -150,8 +150,8 @@ impl KmsManager {
     }
 
     #[cfg(all(test, feature = "vault"))]
-    pub(crate) fn with_idle_bucket_keys(mut self) -> Self {
-        self.bucket_keys = Arc::new(BucketKeyCache::with_idle_reuse(true));
+    pub(crate) fn with_retained_bucket_keys(mut self) -> Self {
+        self.bucket_keys = Arc::new(BucketKeyCache::with_write_reuse(true));
         self
     }
 
