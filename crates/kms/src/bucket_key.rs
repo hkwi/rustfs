@@ -113,11 +113,11 @@ impl OpenWriteKey {
     }
 }
 
-type RetainedOpenSlot = Arc<OnceCell<Result<Option<OpenWriteKey>>>>;
+type OpenWriteResult = Arc<Result<Option<OpenWriteKey>>>;
 
 struct RetainedWrites {
     candidates: Cache<Scope, Arc<WriteCandidate>>,
-    opened: Cache<Scope, RetainedOpenSlot>,
+    opened: Cache<Scope, OpenWriteResult>,
 }
 
 impl RetainedWrites {
@@ -129,14 +129,6 @@ impl RetainedWrites {
                 .time_to_live(BUCKET_KEY_TTL)
                 .build(),
         }
-    }
-
-    async fn open_slot(&self, scope: &Scope, replace: impl FnMut(&RetainedOpenSlot) -> bool + Send) -> RetainedOpenSlot {
-        self.opened
-            .entry_by_ref(scope)
-            .or_insert_with_if(async { Arc::new(OnceCell::new()) }, replace)
-            .await
-            .into_value()
     }
 
     async fn reserve<F>(
@@ -170,43 +162,25 @@ impl RetainedWrites {
     where
         F: Future<Output = Result<OpenWriteKey>> + Send,
     {
-        let mut slot = self
-            .open_slot(scope, |slot| match slot.get() {
-                None => false,
-                Some(Ok(Some(opened))) => !opened.can_reserve(),
-                Some(_) => true,
-            })
-            .await;
-        for attempt in 0..2 {
+        let mut prior = None;
+        for _ in 0..2 {
             if scope.generation != generation.load(Ordering::Acquire) {
                 return Ok(None);
             }
-            let result = slot
-                .get_or_init(|| async {
-                    let previous = self.candidates.get(scope).await;
-                    if scope.generation != generation.load(Ordering::Acquire) {
-                        return Ok(None);
+            // Moka coalesces the initializer without a cache entry, so Vault
+            // latency cannot use up the completed entry's TTL.
+            let result = self
+                .opened
+                .entry_by_ref(scope)
+                .or_insert_with_if(async { Arc::new(self.refresh_opened(scope, generation, refresh).await) }, |cached| {
+                    match &prior {
+                        Some(prior) => Arc::ptr_eq(cached, prior),
+                        None => !matches!(cached.as_ref(), Ok(Some(opened)) if opened.can_reserve()),
                     }
-                    let previous = previous.filter(|key| key.has_wrap_budget());
-                    let opened = refresh(previous.clone()).await?;
-                    if scope.generation != generation.load(Ordering::Acquire) {
-                        return Ok(None);
-                    }
-                    // Reopening an evicted candidate must not re-admit it. In-flight
-                    // holders still share its nonce counter until their reservations finish.
-                    if !previous
-                        .as_ref()
-                        .is_some_and(|previous| Arc::ptr_eq(previous, &opened.candidate))
-                    {
-                        self.candidates.insert(scope.clone(), opened.candidate.clone()).await;
-                    }
-                    if scope.generation != generation.load(Ordering::Acquire) {
-                        return Ok(None);
-                    }
-                    Ok(Some(opened))
                 })
-                .await;
-            let Some(opened) = result.as_ref().map_err(Clone::clone)? else {
+                .await
+                .into_value();
+            let Some(opened) = result.as_ref().as_ref().map_err(Clone::clone)? else {
                 return Ok(None);
             };
             if scope.generation != generation.load(Ordering::Acquire) {
@@ -226,11 +200,41 @@ impl RetainedWrites {
                     }));
                 }
             }
-            if attempt == 0 {
-                slot = self.open_slot(scope, |current| Arc::ptr_eq(current, &slot)).await;
-            }
+            prior = Some(result);
         }
         Err(KmsError::backend_error("SSE-KMS bucket key write reservation expired or exhausted"))
+    }
+
+    async fn refresh_opened<F>(
+        &self,
+        scope: &Scope,
+        generation: &AtomicU64,
+        refresh: &(impl Fn(Option<Arc<WriteCandidate>>) -> F + Send + Sync),
+    ) -> Result<Option<OpenWriteKey>>
+    where
+        F: Future<Output = Result<OpenWriteKey>> + Send,
+    {
+        let previous = self.candidates.get(scope).await;
+        if scope.generation != generation.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        let previous = previous.filter(|key| key.has_wrap_budget());
+        let opened = refresh(previous.clone()).await?;
+        if scope.generation != generation.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        // Reopening an evicted candidate must not re-admit it. In-flight
+        // holders still share its nonce counter until their reservations finish.
+        if !previous
+            .as_ref()
+            .is_some_and(|previous| Arc::ptr_eq(previous, &opened.candidate))
+        {
+            self.candidates.insert(scope.clone(), opened.candidate.clone()).await;
+        }
+        if scope.generation != generation.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        Ok(Some(opened))
     }
 }
 
@@ -560,15 +564,37 @@ mod tests {
         let scope = fixture_write_scope();
         let generation = AtomicU64::new(0);
         let calls = AtomicUsize::new(0);
+        let started = tokio::sync::Notify::new();
+        let finish = tokio::sync::Notify::new();
         let refresh = |_| {
-            calls.fetch_add(1, Ordering::Relaxed);
+            let call = calls.fetch_add(1, Ordering::Relaxed);
+            let (started, finish) = (&started, &finish);
             async move {
-                tokio::time::sleep(BUCKET_KEY_TTL + Duration::from_secs(1)).await;
+                if call == 0 {
+                    started.notify_one();
+                    finish.notified().await;
+                }
                 Ok(fixture_opened_key(1, None))
             }
         };
 
-        let (one, two) = tokio::join!(writes.reserve(&scope, &generation, refresh), writes.reserve(&scope, &generation, refresh));
+        let (one, two) = tokio::join!(writes.reserve(&scope, &generation, refresh), async {
+            started.notified().await;
+            tokio::time::advance(BUCKET_KEY_TTL + Duration::from_secs(1)).await;
+            assert!(
+                writes.opened.get(&scope).await.is_none(),
+                "an in-flight refresh must not start the cache entry's TTL"
+            );
+            let mut late = Box::pin(writes.reserve(&scope, &generation, refresh));
+            std::future::poll_fn(|cx| {
+                assert!(late.as_mut().poll(cx).is_pending());
+                std::task::Poll::Ready(())
+            })
+            .await;
+            assert_eq!(calls.load(Ordering::Relaxed), 1, "late write joins the in-flight refresh");
+            finish.notify_one();
+            late.await
+        });
         let one = one.expect("a slow successful refresh must return a write reservation");
         let two = two.expect("the waiter's reservation must also succeed");
         assert_eq!(one.wrapped, two.wrapped);
@@ -608,6 +634,49 @@ mod tests {
             assert!(!nonces.contains(&reservation.nonce));
             nonces.push(reservation.nonce);
         }
+    }
+
+    #[tokio::test]
+    async fn retained_bucket_key_refresh_can_outlive_mokas_ttl() {
+        let ttl = Duration::from_millis(20);
+        let writes = RetainedWrites {
+            opened: Cache::builder().max_capacity(MAX_BUCKET_KEYS).time_to_live(ttl).build(),
+            ..RetainedWrites::new()
+        };
+        let scope = fixture_write_scope();
+        let generation = AtomicU64::new(0);
+        let calls = AtomicUsize::new(0);
+        let started = tokio::sync::Notify::new();
+        let finish = tokio::sync::Notify::new();
+        let refresh = |_| async {
+            if calls.fetch_add(1, Ordering::Relaxed) == 0 {
+                started.notify_one();
+                finish.notified().await;
+            }
+            Ok(fixture_opened_key(1, None))
+        };
+        let (first, late) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(writes.reserve(&scope, &generation, refresh), async {
+                started.notified().await;
+                // This clock is not paused: even Moka's own TTL has elapsed.
+                tokio::time::sleep(ttl * 2).await;
+                let mut late = Box::pin(writes.reserve(&scope, &generation, refresh));
+                std::future::poll_fn(|cx| {
+                    assert!(late.as_mut().poll(cx).is_pending());
+                    std::task::Poll::Ready(())
+                })
+                .await;
+                finish.notify_one();
+                late.await
+            })
+        })
+        .await
+        .expect("both reservations must finish");
+        let first = first.expect("initial reservation");
+        let late = late.expect("late reservation");
+        assert_eq!(first.wrapped, late.wrapped);
+        assert_ne!(first.nonce, late.nonce);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
     }
 
     #[tokio::test(start_paused = true)]
@@ -695,7 +764,6 @@ mod tests {
             .reserve(&scope, &generation, |previous| async move {
                 let previous = previous.expect("retained candidate");
                 writes_ref.candidates.invalidate(scope_ref).await;
-                writes_ref.opened.invalidate(scope_ref).await;
                 Ok(fixture_opened_key(1, Some(previous)))
             })
             .await
@@ -703,7 +771,7 @@ mod tests {
         assert_eq!(first.wrapped, next.wrapped);
         assert_ne!(first.nonce, next.nonce);
         assert!(writes.candidates.get(&scope).await.is_none());
-        assert!(writes.opened.get(&scope).await.is_none());
+        writes.opened.invalidate(&scope).await;
         let fresh = writes
             .reserve(&scope, &generation, |previous| async move {
                 assert!(previous.is_none(), "evicted candidate must not be restored");

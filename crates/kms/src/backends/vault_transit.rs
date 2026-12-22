@@ -434,6 +434,7 @@ pub struct VaultTransitKmsClient {
     own_metadata_writes: OwnWrites,
     /// Budgets wrapping every outbound Vault call (see `crate::policy`).
     retry: RetryPolicy,
+    reopen_retry: RetryPolicy,
     /// Cancellation point for the operation executor: aborts in-flight
     /// attempts and backoff sleeps. Owned by the client and currently never
     /// triggered — shutdown drops the whole client — but kept as the single
@@ -479,6 +480,7 @@ impl VaultTransitKmsClient {
                 .time_to_live(METADATA_CACHE_TTL)
                 .build(),
             own_metadata_writes: OwnWrites::new(),
+            reopen_retry: retry.isolated_single_attempt("bucket_key_reopen"),
             retry,
             cancel: CancellationToken::new(),
         })
@@ -603,14 +605,9 @@ impl VaultTransitKmsClient {
         validate_key_id_segment(key_id)?;
         let aad = Self::canonicalize_context(encryption_context)?;
         let aad = aad.as_deref();
-        let mut single_attempt;
         let (operation, retry) = match mode {
             TransitDecryptMode::Required => ("vault_transit_decrypt", &self.retry),
-            TransitDecryptMode::BucketKeyReopen => {
-                single_attempt = self.retry.clone();
-                single_attempt.max_attempts = 1;
-                ("vault_transit_reopen_bucket_key", &single_attempt)
-            }
+            TransitDecryptMode::BucketKeyReopen => ("vault_transit_reopen_bucket_key", &self.reopen_retry),
         };
 
         let response = policy::execute(operation, OpClass::ReadIdempotent, retry, &self.cancel, move || async move {
@@ -3742,6 +3739,31 @@ mod tests {
                 .is_err()
         );
         assert_eq!(vault.requests().len(), 9, "a denied write must not try to reopen the previous key");
+    }
+
+    #[tokio::test]
+    async fn bucket_key_reopen_failures_do_not_trip_the_required_circuit() {
+        let mut responses: Vec<_> = (0..5)
+            .map(|_| ScriptedResponse::error(503, "fixture optional decrypt unavailable"))
+            .collect();
+        responses.push(ScriptedResponse::ok(
+            serde_json::json!({ "plaintext": BASE64.encode_to_string([0x72; 32]) }),
+        ));
+        let (vault, client) = scripted_client(responses).await;
+        for _ in 0..5 {
+            assert!(
+                client
+                    .transit_decrypt("wired-key", "vault:v1:fixture", &HashMap::new(), TransitDecryptMode::BucketKeyReopen)
+                    .await
+                    .is_err()
+            );
+        }
+        let plaintext = client
+            .transit_decrypt("wired-key", "vault:v1:fixture", &HashMap::new(), TransitDecryptMode::Required)
+            .await
+            .expect("optional failures must not reject a required read");
+        assert_eq!(plaintext, [0x72; 32]);
+        assert_eq!(vault.requests().len(), 6, "optional decrypts still run only once");
     }
 
     #[tokio::test]
