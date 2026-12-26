@@ -245,6 +245,9 @@ impl DirectoryProgress {
     pub(crate) fn retains_scheduling_position(&self, previous: &Self) -> bool {
         self.maintenance_rewinds >= previous.maintenance_rewinds && self.extends(previous)
     }
+    pub(crate) fn restarted_maintenance(&self, previous: &Self) -> bool {
+        self.maintenance_rewinds > previous.maintenance_rewinds && self.same_source(previous)
+    }
     pub(crate) fn covers(&self, path: &str) -> bool {
         compacted_child_covers(&self.parent, self.pivot.as_deref(), &self.through, path)
     }

@@ -748,6 +748,28 @@ impl DataUsageDurableProgress {
             .any(|(separator, _)| directory_progress_for(&self.compacted, &path[..separator], |entry| &entry.parent).any(covers))
     }
 
+    pub(crate) fn enumeration_advanced_from(&self, previous: &Self) -> bool {
+        let Some(source) = self.active_source.as_deref() else {
+            return false;
+        };
+        self.listings.iter().any(|after| {
+            after.physical.endpoint == source
+                && !directory_progress_for(&previous.listings, &after.parent, |entry| &entry.parent)
+                    .any(|before| before.extends(after))
+        }) || (previous.active_source.as_deref() == Some(source)
+            && self.raw.iter().any(|(parent, after)| {
+                after.committed_entries() > previous.raw.get(parent).map_or(0, |before| before.committed_entries())
+            }))
+    }
+
+    pub(crate) fn counted_maintenance_rewind_from(&self, previous: &Self) -> bool {
+        previous.compacted.iter().any(|before| {
+            Some(before.physical.endpoint.as_str()) == self.active_source.as_deref()
+                && directory_progress_for(&self.compacted, &before.parent, |entry| &entry.parent)
+                    .any(|after| after.restarted_maintenance(before))
+        })
+    }
+
     pub(crate) fn advanced_from(&self, previous: &Self) -> bool {
         if self.bucket != previous.bucket
             || self.source.is_none()
@@ -778,27 +800,28 @@ impl DataUsageDurableProgress {
         if active.is_some_and(|source| rewinds_on(self, source) < rewinds_on(previous, source)) {
             return false;
         }
-        let linked_rewound = active.is_some_and(|source| {
+        let linked_rewind_started = active.is_some_and(|source| {
             rewinds_on(self, source) > rewinds_on(previous, source)
-                && previous.source_frontier(active).is_some()
-                && (self.frontier.is_some()
-                    || !self.raw.is_empty()
-                    || self.listings.iter().any(|entry| entry.physical.endpoint == source))
+                && (previous.source_frontier(active).is_some()
+                    || (active == old && previous.raw.values().any(|page| page.committed_entries() > 0)))
         });
+        let linked_rewound = linked_rewind_started && (self.frontier.is_some() || self.enumeration_advanced_from(previous));
+        // A newly counted child may supersede the linked frontier without
+        // authorizing loss of raw positions outside that child's subtree.
+        let rewound_frontier = linked_rewound || (linked_rewind_started && self.counted_maintenance_rewind_from(previous));
         // A frontier can move from active to dormant without earning a turn.
         // Retention and forward movement are compared only on the same source.
         if previous
             .frontier
             .as_deref()
-            .is_some_and(|path| !(linked_rewound && old == active) && !self.covers_on(old, path))
-            || previous
-                .dormant
-                .iter()
-                .any(|(source, path)| !(linked_rewound && Some(source.as_str()) == active) && !self.covers_on(Some(source), path))
+            .is_some_and(|path| !(rewound_frontier && old == active) && !self.covers_on(old, path))
+            || previous.dormant.iter().any(|(source, path)| {
+                !(rewound_frontier && Some(source.as_str()) == active) && !self.covers_on(Some(source), path)
+            })
         {
             return false;
         }
-        let mut advanced = linked_rewound
+        let mut advanced = rewound_frontier
             || self.frontier.as_deref().is_some_and(|now| {
                 previous
                     .source_frontier(active)

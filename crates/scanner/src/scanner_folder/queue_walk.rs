@@ -100,6 +100,9 @@ impl FolderScanner {
                 if let Some((_, linked)) = &mut listing.acknowledge_previous {
                     *linked = true;
                 }
+                if self.revisit_maintenance {
+                    self.record_completed_child(&folder_item.name);
+                }
                 global_metrics()
                     .scan_observation()
                     .record_cache_reuse(ScannerCacheReuseKind::CoveredNamespace, started.elapsed());

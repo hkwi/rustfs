@@ -17,6 +17,169 @@ fn rule_evaluations(object: &str) -> usize {
 
 #[tokio::test]
 #[serial]
+async fn maintenance_revisit_zero_work_keeps_the_saved_checkpoint() {
+    use rustfs_concurrency::adaptive::NodeAdmission;
+
+    let temp = tempfile::tempdir().expect("fixture directory");
+    let root = temp.path().join("disk");
+    let config = ScannerCycleBudgetConfig {
+        max_objects: Some(6),
+        ..Default::default()
+    };
+    let mut cache = seed_flat_bucket(&root, 24).await;
+    cache.info.lifecycle = Some(keep_everything_rule());
+    for _ in 0..2 {
+        cache = scan_one_restart_round(&root, cache, config).await.outcome;
+    }
+    cache.info.scan_progress.as_mut().expect("active sweep").requested_plan = crate::DataUsageScanPlanDigest([91; 32]);
+    let frontier = cache.validated_scan_frontier().expect("saved frontier").to_owned();
+    assert!(!cache.info.scan_directory_work.is_empty(), "fixture must carry a saved listing");
+    let before = cache.durable_scan_progress();
+    let before_objects = cache.checked_flatten("bucket").expect("saved tree").objects;
+    let before_revisit = cache.info.scan_maintenance_revisit;
+
+    let disk = open_fixture_disk(&root).await;
+    let scan = |cache, config| {
+        let budget = ScannerCycleBudget::new_with_progress_tracking(&CancellationToken::new(), config);
+        scan_data_folder(
+            budget.token(),
+            budget,
+            vec![disk.clone()],
+            disk.clone(),
+            cache,
+            None,
+            HealScanMode::Normal,
+            SCANNER_SLEEPER.clone(),
+        )
+    };
+    for resource_deferred in [false, true] {
+        let stopped = if resource_deferred {
+            let gate = NodeAdmission::new(std::num::NonZeroU16::MIN);
+            crate::workload_admission::TEST_SCANNER_NODE_ADMISSION
+                .scope(gate, scan(cache.clone(), config))
+                .await
+        } else {
+            scan(
+                cache.clone(),
+                ScannerCycleBudgetConfig {
+                    max_directories: Some(0),
+                    ..Default::default()
+                },
+            )
+            .await
+        };
+        let Err(ScannerError::PartialCache(paused)) = stopped else {
+            panic!("interruption must preserve the saved checkpoint: {stopped:?}");
+        };
+        assert_eq!(paused.info.scan_resource_deferred, resource_deferred);
+        assert_eq!(paused.validated_scan_frontier(), Some(frontier.as_str()), "no work ran");
+        assert_eq!(paused.checked_flatten("bucket").expect("saved tree retained").objects, before_objects);
+        assert_eq!(paused.info.scan_maintenance_revisit, before_revisit);
+        assert!(!paused.durable_scan_progress().advanced_from(&before), "no turn credit");
+        let round = scan_one_restart_round(&root, *paused, config).await;
+        assert!(round.outcome.info.scan_maintenance_revisit.rewinds() > before_revisit.rewinds());
+        assert!(round.outcome.durable_scan_progress().advanced_from(&before));
+    }
+}
+
+#[tokio::test]
+#[serial]
+async fn maintenance_revisit_keeps_the_reused_prefix_when_the_next_child_stops() {
+    use super::super::checkpoint_fixture::write_checkpoint_object;
+
+    let temp = tempfile::tempdir().expect("fixture directory");
+    let root = temp.path().join("disk");
+    let mut cache = seed_flat_bucket(&root, 0).await;
+    write_checkpoint_object(&root, "a/0000", &[(Some(Uuid::from_u128(1)), 1)]).await;
+    for index in 0..16_u128 {
+        write_checkpoint_object(&root, &format!("b/{index:04}"), &[(Some(Uuid::from_u128(index + 2)), 1)]).await;
+    }
+    let config = ScannerCycleBudgetConfig {
+        max_objects: Some(6),
+        ..Default::default()
+    };
+    cache = scan_one_restart_round(&root, cache, config).await.outcome;
+    let mut policy = (*keep_everything_rule()).clone();
+    policy.rules[0].filter.as_mut().expect("fixture filter").prefix = Some("b/".into());
+    cache.info.lifecycle = Some(Arc::new(policy));
+    cache.info.scan_progress.as_mut().expect("active sweep").requested_plan = crate::DataUsageScanPlanDigest([92; 32]);
+    assert!(
+        cache
+            .validated_scan_frontier()
+            .expect("saved frontier")
+            .starts_with("bucket/b/")
+    );
+    let before = cache.durable_scan_progress();
+
+    let partial = scan_one_restart_round(
+        &root,
+        cache,
+        ScannerCycleBudgetConfig {
+            max_directories: Some(2),
+            ..Default::default()
+        },
+    )
+    .await;
+    assert!(!partial.finished);
+    assert_eq!(
+        partial.outcome.validated_scan_frontier(),
+        Some("bucket/a"),
+        "reused coverage precedes the stopped child"
+    );
+    let paused = partial.outcome.durable_scan_progress();
+    assert!(paused.advanced_from(&before), "the rewind must be persistable");
+    let resumed = scan_one_restart_round(&root, partial.outcome, config).await;
+    assert!(
+        resumed.outcome.durable_scan_progress().advanced_from(&paused),
+        "resume must earn the next turn"
+    );
+}
+
+#[tokio::test]
+async fn maintenance_revisit_can_replace_an_active_raw_only_position_once() {
+    fn raw(parent: &str) -> RawEnumerationPageIndex {
+        let mut index = RawEnumerationPageIndex::new(parent, 1).expect("page owner");
+        index
+            .ingest_partial_owner_entries(["entry".to_owned()], 1, 0)
+            .expect("stage an entry");
+        index
+            .commit_building_page(index.generation().expect("staged generation"))
+            .expect("commit the raw page");
+        index
+    }
+
+    let temp = tempfile::tempdir().expect("fixture directory");
+    let mut cache = seed_flat_bucket(&temp.path().join("disk"), 0).await;
+    cache.info.scan_directory_source = Some("active".into());
+    cache.info.scan_raw_enumeration_page_index = Some(raw("bucket/b"));
+    let policies = |value| MaintenancePolicies {
+        lifecycle: MaintenancePolicy::Active(crate::DataUsageScanPlanDigest([value; 32])),
+        ..Default::default()
+    };
+    assert!(cache.info.scan_maintenance_revisit.record(policies(1)));
+    let before = cache.durable_scan_progress();
+    assert!(cache.info.scan_maintenance_revisit.record(policies(2)));
+    assert!(
+        !cache.durable_scan_progress().advanced_from(&before),
+        "the unchanged old raw page is not a new rewind"
+    );
+    cache.info.scan_raw_enumeration_page_index = Some(raw("bucket/a"));
+    let rewound = cache.durable_scan_progress();
+    assert!(
+        rewound.advanced_from(&before),
+        "new raw work on the same source earns a turn without a frontier"
+    );
+    assert!(!rewound.advanced_from(&rewound), "same receipt is not a second turn");
+    assert!(!before.advanced_from(&rewound), "the old receipt cannot replace the new pass");
+    cache.info.scan_directory_source = Some("other".into());
+    assert!(
+        !cache.durable_scan_progress().advanced_from(&before),
+        "raw pages on another source cannot replace the old pass"
+    );
+}
+
+#[tokio::test]
+#[serial]
 async fn maintenance_rewind_counts_as_durable_progress_once() {
     let temp = tempfile::tempdir().expect("fixture directory");
     for compact in [false, true] {

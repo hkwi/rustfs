@@ -247,6 +247,86 @@ async fn durable_maintenance_rewind_does_not_replace_unrelated_directory_work() 
 }
 
 #[tokio::test]
+async fn durable_maintenance_rewind_accepts_recounted_compacted_child_at_same_position() {
+    use crate::data_usage_define::{DataUsageScanPlanDigest, MaintenancePolicies, MaintenancePolicy};
+    use crate::raw_page_index::RawEnumerationPageIndex;
+
+    let mut info = checkpoint_info();
+    info.scan_progress.as_mut().expect("fixture sweep").requested_plan = DataUsageScanPlanDigest([2; 32]);
+    let policies = |value| MaintenancePolicies {
+        lifecycle: MaintenancePolicy::Active(DataUsageScanPlanDigest([value; 32])),
+        ..Default::default()
+    };
+    assert!(info.scan_maintenance_revisit.record(policies(3)));
+    let [mut counted, _] = DirectoryCheckpoint::storage_fixture(&info, 9, [6, 6]).await;
+    counted.parent = "bucket/b".to_owned();
+    assert!(counted.maintenance_revisit.record(policies(3)));
+    counted.digest = counted.checksum(counted.manifest()).expect("sign compacted child");
+
+    let raw = |parent| {
+        let mut index = RawEnumerationPageIndex::new(parent, 1).expect("fixture raw page");
+        index
+            .ingest_partial_owner_entries(["entry".to_owned()], 1, 0)
+            .expect("stage raw entry");
+        index
+            .commit_building_page(index.generation().expect("staged generation"))
+            .expect("commit raw page");
+        index
+    };
+    info.scan_directory_work.push(counted.clone());
+    info.scan_raw_enumeration_page_index = Some(raw("bucket/b/obj-000006"));
+    info.scan_raw_enumeration_path_page_indexes.push(raw("bucket/z"));
+    let mut cache = crate::DataUsageCache {
+        info,
+        ..Default::default()
+    };
+    cache.replace("bucket", "", DataUsageEntry::default());
+    cache.replace(
+        "bucket/a",
+        "bucket",
+        DataUsageEntry {
+            objects: 1,
+            ..Default::default()
+        },
+    );
+    cache
+        .seal_scan_frontier(Some("bucket/a"))
+        .expect("seal earlier linked prefix");
+    assert_eq!(cache.validated_scan_frontier(), Some("bucket/a"));
+    let before = cache.durable_scan_progress();
+
+    assert!(cache.info.scan_maintenance_revisit.record(policies(4)));
+    cache.seal_scan_frontier(None).expect("partway through the compacted child");
+    assert!(counted.maintenance_revisit.record(policies(4)));
+    let mut listing_only = counted.clone();
+    listing_only.aggregate = None;
+    listing_only.digest = listing_only
+        .checksum(listing_only.manifest())
+        .expect("sign listing without subtotal");
+    cache.info.scan_directory_work = vec![listing_only];
+    assert!(
+        !cache.durable_scan_progress().advanced_from(&before),
+        "a sealed listing alone is not counted work"
+    );
+
+    assert_eq!(counted.display_usage(&cache.info).expect("six counted children").1.objects, 6);
+    cache.info.scan_directory_work = vec![counted];
+    let after = cache.durable_scan_progress();
+    assert!(
+        after.advanced_from(&before),
+        "recounting to the same position under a new policy is durable work"
+    );
+    assert!(!after.advanced_from(&after), "the same subtotal does not earn a second turn");
+    assert!(!before.advanced_from(&after), "the old policy cannot replace the new pass");
+
+    cache.info.scan_raw_enumeration_path_page_indexes.clear();
+    assert!(
+        !cache.durable_scan_progress().advanced_from(&before),
+        "the compacted rewind must not discard unrelated raw progress"
+    );
+}
+
+#[tokio::test]
 async fn a_new_writer_generation_reuses_only_the_position_and_membership() {
     let mut info = checkpoint_info();
     let [checkpoint, _] = DirectoryCheckpoint::storage_fixture(&info, 5, [2, 3]).await;

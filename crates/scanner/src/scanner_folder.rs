@@ -1343,7 +1343,9 @@ impl FolderScanner {
         child_hash: &DataUsageHash,
         abandoned_children: &DataUsageHashMap,
     ) -> bool {
-        let decision = if let Some(prefix_scan_scope) = &self.prefix_scan_scope {
+        // A scoped usage refresh does not prove coverage of a maintenance
+        // rewind. Only the validated earlier frontier can supply reused work.
+        let decision = if let Some(prefix_scan_scope) = self.prefix_scan_scope.as_ref().filter(|_| !self.revisit_maintenance) {
             if folder.parent.is_some() || folder.name != self.old_cache.info.name {
                 ScannerCacheReuseDecision::NotRoot
             } else if into.compacted {
@@ -3533,6 +3535,11 @@ impl FolderScanner {
                     self.new_cache
                         .copy_with_children(&self.old_cache, &child, &Some(this_hash.clone()));
                     into.add_child(&child);
+                    if self.revisit_maintenance {
+                        // During a rewind, all restored links above have passed
+                        // the earlier-frontier check, not just scoped reuse.
+                        self.record_completed_child(name);
+                    }
                 }
             }
         }
@@ -4155,20 +4162,17 @@ pub(crate) async fn scan_data_folder_scoped_with_set_width(
                 let legacy_coverage_gap = scanner.coverage_gap && scanner.old_cache.info.scan_progress.is_none();
                 let raw_enumeration_path_page_indexes = scanner.raw_enumeration_path_page_indexes();
                 let (raw_enumeration_cursor, raw_enumeration_page_index) = scanner.take_raw_enumeration_resume_state();
-                let carry_forward_cache = ((raw_enumeration_cursor.is_some() || raw_enumeration_page_index.is_some())
-                    && !root_has_progress)
-                    .then(|| std::mem::take(&mut scanner.old_cache.cache));
+                let retain_old_tree = !root_has_progress
+                    && (raw_enumeration_cursor.is_some() || raw_enumeration_page_index.is_some() || scanner.revisit_maintenance);
                 if root_has_progress {
                     scanner.carry_forward_old_children(&root_hash, &mut root);
                 }
                 let coverage_frontier = clone_cache_value(&scanner.coverage_frontier);
                 let directories = scanner.saved_directories();
-                let new_cache = scanner.as_mut_new_cache();
+                let new_cache = &mut scanner.new_cache;
                 new_cache.info.scan_directory_work = directories;
                 if root_has_progress {
                     new_cache.replace_hashed(&root_hash, &None, &root);
-                } else if let Some(cache) = carry_forward_cache {
-                    new_cache.cache = cache;
                 }
                 if raw_enumeration_cursor.is_some() {
                     new_cache.info.scan_raw_enumeration_cursor = raw_enumeration_cursor;
@@ -4184,6 +4188,24 @@ pub(crate) async fn scan_data_folder_scoped_with_set_width(
                     new_cache.info.scan_resume_after = None;
                     new_cache.info.scan_coverage_receipt = None;
                     new_cache.info.scan_coverage_measured_at = None;
+                }
+                if scanner.revisit_maintenance && !root_has_progress && {
+                    let previous = scanner.old_cache.durable_scan_progress();
+                    let current = new_cache.durable_scan_progress();
+                    !current.enumeration_advanced_from(&previous) && !current.counted_maintenance_rewind_from(&previous)
+                } {
+                    // A copied listing is not work from this rewind. Keep its
+                    // old position and policy state so the next turn can retry.
+                    let mut paused = scanner.old_cache;
+                    paused.info.pending_heals = std::mem::take(&mut new_cache.info.pending_heals);
+                    paused.info.size_reconciliation = std::mem::take(&mut new_cache.info.size_reconciliation);
+                    paused.info.snapshot_complete = false;
+                    paused.info.scan_resource_deferred = matches!(&e, ScannerError::ResourceDeferred);
+                    close_disk_guard.close().await;
+                    return Err(ScannerError::PartialCache(Box::new(paused)));
+                }
+                if retain_old_tree {
+                    new_cache.cache = std::mem::take(&mut scanner.old_cache.cache);
                 }
                 if partial_cache_is_useful(&root, pending_heals_changed)
                     || !new_cache.info.scan_directory_work.is_empty()
